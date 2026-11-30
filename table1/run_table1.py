@@ -153,11 +153,24 @@ def load_input(path, config):
 
         if 'weights' in record:
             saw_weights = True
-            weight = np.asarray(record['weights'], dtype=np.float64).T
-            if weight.shape != selected.shape:
-                raise ValueError(
-                    f'{path.name}: weight shape {weight.shape} != strengths {selected.shape}'
-                )
+            weight = np.asarray(record['weights'], dtype=np.float64)
+            n_tokens, n_layers = selected.shape
+            if weight.ndim == 2:
+                # Legacy (layers, tokens) mask.
+                weight = weight.T
+                if weight.shape != selected.shape:
+                    raise ValueError(
+                        f'{path.name}: weight shape {weight.shape} != strengths {selected.shape}'
+                    )
+            elif weight.ndim == 3:
+                # Full attention: (layers, query, key) from get_weights.
+                if weight.shape != (n_layers, n_tokens, n_tokens):
+                    raise ValueError(
+                        f'{path.name}: attention shape {weight.shape} != '
+                        f'{(n_layers, n_tokens, n_tokens)}'
+                    )
+            else:
+                raise ValueError(f'{path.name}: weights must be 2D or 3D, got {weight.ndim}D')
             weights.append(weight)
         elif saw_weights:
             raise ValueError(f'{path.name}: some records are missing weights')
@@ -190,11 +203,7 @@ def _sign_from_cls(matrix: np.ndarray) -> np.ndarray:
 
 def predict_all(raw, config, output_dir: Path | None = None, weights=None):
     rng = random.Random(config['random_seed'])
-    if weights is not None:
-        inputs = raw * weights
-    else:
-        inputs = raw
-    
+    inputs = raw
     n_tokens, n_layers = inputs.shape[1], inputs.shape[2]
     majority = (inputs >= 0).sum(axis=(1, 2)) >= n_tokens * n_layers / 2
 
@@ -205,11 +214,13 @@ def predict_all(raw, config, output_dir: Path | None = None, weights=None):
     average_pred = np.where(inputs.mean(axis=(1, 2)) >= 0, 1, -1).astype(np.int8)
     majority_pred = np.where(majority, 1, -1).astype(np.int8)
 
-    latent_debate = propagate(inputs)
-    quadratic = propagate(inputs, quadratic=True)
-    cls_patch_only = propagate(inputs, cls_patch_only=True)
-    cls_only = propagate(inputs, cls_only=True)
-    weighted = propagate(inputs, weighted=True)
+    latent_debate = propagate(inputs, attention_weights=weights)
+    quadratic = propagate(inputs, quadratic=True, attention_weights=weights)
+    cls_patch_only = propagate(inputs, cls_patch_only=True, attention_weights=weights)
+    cls_only = propagate(inputs, cls_only=True, attention_weights=weights)
+    weighted = propagate(inputs, weighted=True, attention_weights=weights)
+    cls_attention = propagate(inputs, cls_attention=True, attention_weights=weights)
+    full_attention = propagate(inputs, full_attention=True, attention_weights=weights)
 
     unweighted_pred = _sign_from_cls(raw)
     inputs_pred = _sign_from_cls(inputs)
@@ -218,7 +229,9 @@ def predict_all(raw, config, output_dir: Path | None = None, weights=None):
     cls_patch_only_pred = _sign_from_cls(cls_patch_only)
     cls_only_pred = _sign_from_cls(cls_only)
     weighted_pred = _sign_from_cls(weighted)
-
+    cls_attention_pred = _sign_from_cls(cls_attention)
+    full_attention_pred = _sign_from_cls(full_attention)
+    
     by_method = {
         'Random': random_pred,
         'Average': average_pred,
@@ -230,6 +243,8 @@ def predict_all(raw, config, output_dir: Path | None = None, weights=None):
         'CLS Patch only': cls_patch_only_pred,
         'CLS only': cls_only_pred,
         'Weighted': weighted_pred,
+        'Attention CLS': cls_attention_pred,
+        'Full Attention': full_attention_pred,
     }
 
     unknown = [m for m in config['methods'] if m not in by_method]

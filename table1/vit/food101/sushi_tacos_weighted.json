@@ -28,7 +28,9 @@
     "Quadratic",
     "CLS Patch only",
     "CLS only",
-    "Weighted"
+    "Weighted",
+    "Attention CLS",
+    "Full Attention"
   ],
   "datasets": [
     {

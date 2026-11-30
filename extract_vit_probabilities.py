@@ -90,10 +90,9 @@ def get_weights(
     hidden_states: tuple[torch.Tensor, ...],
 ) -> torch.Tensor:
     """
-    Retrieve weights for token-layer strengths using CLS→patch attention.
+    Full attention weights, shape (layers, tokens, tokens).
 
-    Pre-softmax logits are computed per head; softmax is over patch keys only (CLS excluded).
-    Head weights are averaged; embedding row uses all ones.
+    Mean pre-softmax logits over heads, then sigmoid centered on that matrix.
     """
     vit = model.vit
     num_heads = model.config.num_attention_heads
@@ -111,7 +110,7 @@ def get_weights(
         k = _reshape_for_heads(layer.attention.k_proj(h_norm), num_heads, head_dim)
         
         attn_logits = q.permute(1, 0, 2) @ k.permute(1, 2, 0) * scale
-        cls_patch_logits = attn_logits[:, 0, 1:].mean(dim=0)
+        cls_patch_logits = attn_logits.mean(dim=0)
 
         patch_weights = cls_patch_logits
         temperature = 0.5
@@ -121,19 +120,6 @@ def get_weights(
         weight_rows.append(patch_weights)
 
     weights = torch.stack(weight_rows, dim=0)
-    cls_column = torch.ones(
-        weights.shape[0],
-        1,
-        device=weights.device,
-        dtype=weights.dtype,
-    )
-    weights = torch.cat([cls_column, weights], dim=1)
-
-    if weights.shape != initial_strengths.shape:
-        raise ValueError(
-            f'Attention weight shape {tuple(weights.shape)} does not match '
-            f'initial_strengths {tuple(initial_strengths.shape)}'
-        )
     return weights
 
 

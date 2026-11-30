@@ -315,19 +315,24 @@ def _subsample_indices(indices: np.ndarray, max_count: int) -> np.ndarray:
     return indices[positions]
 
 
-def _output_for_method(method: str, strengths: np.ndarray) -> np.ndarray:
-    """Propagated token-layer tensor for one method. ``strengths`` is already masked or not."""
+def _output_for_method(method: str, strengths: np.ndarray, attention_weights=None) -> np.ndarray:
+    """Propagated token-layer tensor. Attention weights are optional and passed through."""
     name = method.lower()
+    kwargs = {'attention_weights': attention_weights}
+    if 'full attention' in name:
+        return propagate(strengths, full_attention=True, **kwargs)
+    if 'attention cls' in name:
+        return propagate(strengths, cls_attention=True, **kwargs)
     if 'quadratic' in name:
-        return propagate(strengths, quadratic=True)
+        return propagate(strengths, quadratic=True, **kwargs)
     if 'patch only' in name and 'cls' in name:
-        return propagate(strengths, cls_patch_only=True)
+        return propagate(strengths, cls_patch_only=True, **kwargs)
     if 'cls only' in name:
-        return propagate(strengths, cls_only=True)
+        return propagate(strengths, cls_only=True, **kwargs)
     if name == 'weighted':
-        return propagate(strengths, weighted=True)
+        return propagate(strengths, weighted=True, **kwargs)
     if 'latent' in name or 'debate' in name:
-        return propagate(strengths)
+        return propagate(strengths, **kwargs)
     return strengths
 
 
@@ -350,14 +355,19 @@ def activation_rows(
         return [
             ('Raw', raw),
             ('Unweighted output', _output_for_method(method, raw)),
-            ('Weighted output', _output_for_method(method, raw * weights)),
+            ('Weighted output', _output_for_method(method, raw, attention_weights=weights)),
         ]
-    if weights is not None:
+    if weights is not None and weights.ndim == raw.ndim:
         masked = raw * weights
         return [
             ('Raw', raw),
             ('raw*weights', masked),
-            ('Weighted output', _output_for_method(method, masked)),
+            ('Weighted output', _output_for_method(method, raw, attention_weights=weights)),
+        ]
+    if weights is not None:
+        return [
+            ('Raw', raw),
+            ('Output', _output_for_method(method, raw, attention_weights=weights)),
         ]
     if method.strip().lower() == 'raw' or 'unweighted' in method.lower():
         return [

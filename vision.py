@@ -156,7 +156,13 @@ def plot_stem(dataset: str, stem: str, *, compare: bool) -> None:
             raise SystemExit(
                 f'{stem}_weighted.jsonl has no weights. Re-extract with --weighted first.'
             )
-        if weights.shape != raw.shape:
+        n_tokens, n_layers = raw.shape[1], raw.shape[2]
+        vector = weights.ndim == raw.ndim and weights.shape == raw.shape
+        matrix = (
+            weights.ndim == raw.ndim + 1
+            and weights.shape[1:] == (n_layers, n_tokens, n_tokens)
+        )
+        if not vector and not matrix:
             raise SystemExit(
                 f'Weight shape {weights.shape} does not match strengths {raw.shape} for {stem}'
             )
