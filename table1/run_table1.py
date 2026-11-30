@@ -212,6 +212,7 @@ def predict_all(raw, config, output_dir: Path | None = None, weights=None):
     weighted = propagate(inputs, weighted=True)
 
     unweighted_pred = _sign_from_cls(raw)
+    inputs_pred = _sign_from_cls(inputs)
     latent_debate_pred = _sign_from_cls(latent_debate)
     quadratic_pred = _sign_from_cls(quadratic)
     cls_patch_only_pred = _sign_from_cls(cls_patch_only)
@@ -223,6 +224,7 @@ def predict_all(raw, config, output_dir: Path | None = None, weights=None):
         'Average': average_pred,
         'Majority Voting': majority_pred,
         'Raw': unweighted_pred,
+        'Input': inputs_pred,
         'Latent Debate -- w/o token weight': latent_debate_pred,
         'Quadratic': quadratic_pred,
         'CLS Patch only': cls_patch_only_pred,

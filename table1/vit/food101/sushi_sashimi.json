@@ -23,6 +23,7 @@
     "Average",
     "Majority Voting",
     "Raw",
+    "Input",
     "Latent Debate -- w/o token weight",
     "Quadratic",
     "CLS Patch only",

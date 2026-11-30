@@ -23,6 +23,7 @@
     "Average",
     "Majority Voting",
     "Raw",
+    "Input",
     "Latent Debate -- w/o token weight",
     "Quadratic",
     "CLS Patch only",
@@ -30,12 +31,17 @@
     "Weighted"
   ],
   "datasets": [
-    {"name": "food101", "tokens": 6}
+    {
+      "name": "food101",
+      "tokens": 6
+    }
   ],
   "models": [
     {
       "name": "google/vit-base-patch16-224",
-      "files": ["dumplings_gyoza_weighted.jsonl"]
+      "files": [
+        "dumplings_gyoza_weighted.jsonl"
+      ]
     }
   ]
 }
