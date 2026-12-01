@@ -14,7 +14,7 @@ model:
 strength:
   positive_class: "rock crab, Cancer irroratus"
   negative_class: fiddler crab
-  weight_by_cls_attention: false
+  extract_attention_weights: false
 
 output:
   path: data/vit/imagenet100/rock_crab_fiddler_crab.jsonl

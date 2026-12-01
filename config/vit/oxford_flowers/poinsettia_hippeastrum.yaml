@@ -15,7 +15,7 @@ model:
 strength:
   positive_class: poinsettia
   negative_class: hippeastrum
-  weight_by_cls_attention: false
+  extract_attention_weights: false
 
 output:
   path: data/vit/oxford_flowers/poinsettia_hippeastrum.jsonl

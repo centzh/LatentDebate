@@ -14,7 +14,7 @@ model:
 strength:
   positive_class: sushi
   negative_class: tacos
-  weight_by_cls_attention: true
+  extract_attention_weights: true
 
 output:
   path: data/vit/food101/sushi_tacos_weighted.jsonl

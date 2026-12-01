@@ -15,7 +15,7 @@ model:
 strength:
   positive_class: balloon flower
   negative_class: tree poppy
-  weight_by_cls_attention: false
+  extract_attention_weights: false
 
 output:
   path: data/vit/oxford_flowers/balloon_flower_tree_poppy.jsonl

@@ -15,7 +15,7 @@ model:
 strength:
   positive_class: hard-leaved pocket orchid
   negative_class: monkshood
-  weight_by_cls_attention: false
+  extract_attention_weights: false
 
 output:
   path: data/vit/oxford_flowers/hard_leaved_pocket_orchid_monkshood.jsonl

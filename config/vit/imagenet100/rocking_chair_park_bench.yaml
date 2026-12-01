@@ -14,7 +14,7 @@ model:
 strength:
   positive_class: "rocking chair, rocker"
   negative_class: park bench
-  weight_by_cls_attention: false
+  extract_attention_weights: false
 
 output:
   path: data/vit/imagenet100/rocking_chair_park_bench.jsonl

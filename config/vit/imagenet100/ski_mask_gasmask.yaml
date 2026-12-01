@@ -14,7 +14,7 @@ model:
 strength:
   positive_class: ski mask
   negative_class: "gasmask, respirator, gas helmet"
-  weight_by_cls_attention: false
+  extract_attention_weights: false
 
 output:
   path: data/vit/imagenet100/ski_mask_gasmask.jsonl

@@ -15,7 +15,7 @@ model:
 strength:
   positive_class: buttercup
   negative_class: mexican aster
-  weight_by_cls_attention: false
+  extract_attention_weights: false
 
 output:
   path: data/vit/oxford_flowers/buttercup_mexican_aster.jsonl

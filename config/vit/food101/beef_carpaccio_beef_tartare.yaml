@@ -14,7 +14,7 @@ model:
 strength:
   positive_class: beef_carpaccio
   negative_class: beef_tartare
-  weight_by_cls_attention: false
+  extract_attention_weights: false
 
 output:
   path: data/vit/food101/beef_carpaccio_beef_tartare.jsonl

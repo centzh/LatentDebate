@@ -14,7 +14,7 @@ model:
 strength:
   positive_class: caesar_salad
   negative_class: caprese_salad
-  weight_by_cls_attention: false
+  extract_attention_weights: false
 
 output:
   path: data/vit/food101/caesar_salad_caprese_salad.jsonl
