@@ -22,6 +22,31 @@ logger = logging.get_logger(__name__)
 
 HERE = Path(__file__).resolve().parent
 
+def check_config(cfg: dict):
+    hub_id = cfg.get("dataset", {}).get("hub_id")
+    split = cfg.get("dataset", {}).get("split")
+    include_classes = cfg.get("dataset", {}).get("include_classes")
+    positive_class = cfg.get("strength", {}).get("positive_class")
+    negative_class = cfg.get("strength", {}).get("negative_class")
+    extract_attention_weights = cfg.get("strength", {}).get("extract_attention_weights")
+    model_pretrained = cfg.get("model", {}).get("pretrained")
+    model_device_map = cfg.get("model", {}).get("device_map")
+    output_path = cfg.get("output", {}).get("path")
+
+    if not hub_id or not split or not include_classes:
+        raise ValueError("Hub ID, dataset split and include classes must be specified in the config file.")
+    elif not isinstance(include_classes, list) or len(include_classes) != 2:
+        raise ValueError("Include classes must be a list of 2 classes.")
+    elif positive_class == negative_class:
+        raise ValueError("Positive and negative classes must be different.")
+    elif positive_class not in include_classes or negative_class not in include_classes:
+        raise ValueError("Positive and negative classes must be in include classes.")
+    elif not model_pretrained:
+        raise ValueError("Model pretrained must be specified in the config file.")
+    elif not model_device_map:
+        raise ValueError("Model device map must be specified in the config file.")
+    elif not output_path:
+        raise ValueError("Output path must be specified in the config file.")
 
 def load_config(path: Path) -> dict:
     with path.open(encoding="utf-8") as f:
@@ -106,28 +131,24 @@ def main():
     cfg = load_config(args.config)
     login()
 
-    hub_id = cfg["dataset"]["hub_id"]
-    split = cfg["dataset"]["split"]
-    include_classes = cfg["dataset"].get("include_classes")
-
+    # Load dataset
     full_dataset = load_dataset(hub_id, split=split)
     dataset = select_dataset(full_dataset, include_classes)
-
-    positive_class = cfg["strength"]["positive_class"]
-    negative_class = cfg["strength"]["negative_class"]
-    weight_by_cls_attention = bool(cfg["strength"].get("weight_by_cls_attention", False))
     positive_label = get_label(full_dataset, positive_class)
     negative_label = get_label(full_dataset, negative_class)
 
-    processor = AutoImageProcessor.from_pretrained(cfg["model"]["pretrained"])
+    # Load model
+    processor = AutoImageProcessor.from_pretrained(model_pretrained)
     model = AutoModelForImageClassification.from_pretrained(
-        cfg["model"]["pretrained"],
-        device_map=cfg["model"]["device_map"],
+        model_pretrained,
+        device_map=model_device_map,
     )
+
+    # Set model to evaluation mode
     model.eval()
     device = next(model.parameters()).device
 
-    output_path = Path(cfg["output"]["path"])
+    output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
     with output_path.open("w", encoding="utf-8") as f:
@@ -154,7 +175,7 @@ def main():
             initial_strengths = pair_probs[..., 0]
             initial_strengths = 2*(initial_strengths - 0.5)
 
-            if weight_by_cls_attention:
+            if extract_attention_weights:
                 weights = get_weights(
                     model,
                     initial_strengths,
@@ -173,7 +194,7 @@ def main():
                     },
                 },
             }
-            if weight_by_cls_attention:
+            if extract_attention_weights:
                 data["weights"] = weights.detach().cpu().tolist()
             f.write(json.dumps(data) + "\n")
 
