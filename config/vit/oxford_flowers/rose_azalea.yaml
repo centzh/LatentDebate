@@ -19,8 +19,3 @@ strength:
 
 output:
   path: data/vit/oxford_flowers/rose_azalea.jsonl
-
-runtime:
-  log_level: INFO
-  tqdm_desc: Calculating initial strengths
-  log_every_image: false

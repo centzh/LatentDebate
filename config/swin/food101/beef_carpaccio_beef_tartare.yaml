@@ -18,8 +18,3 @@ strength:
 
 output:
   path: data/swin/food101/beef_carpaccio_beef_tartare.jsonl
-
-runtime:
-  log_level: INFO
-  tqdm_desc: Calculating initial strengths
-  log_every_image: false

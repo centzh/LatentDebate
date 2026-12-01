@@ -18,8 +18,3 @@ strength:
 
 output:
   path: data/vit/food101/caesar_salad_caprese_salad.jsonl
-
-runtime:
-  log_level: INFO
-  tqdm_desc: Calculating initial strengths
-  log_every_image: false

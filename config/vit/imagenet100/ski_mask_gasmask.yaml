@@ -18,8 +18,3 @@ strength:
 
 output:
   path: data/vit/imagenet100/ski_mask_gasmask.jsonl
-
-runtime:
-  log_level: INFO
-  tqdm_desc: Calculating initial strengths
-  log_every_image: false

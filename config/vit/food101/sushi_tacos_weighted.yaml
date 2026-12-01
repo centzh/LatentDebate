@@ -18,8 +18,3 @@ strength:
 
 output:
   path: data/vit/food101/sushi_tacos_weighted.jsonl
-
-runtime:
-  log_level: INFO
-  tqdm_desc: Calculating initial strengths
-  log_every_image: false

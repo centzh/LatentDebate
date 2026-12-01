@@ -6,6 +6,7 @@ dataset:
   include_classes:
     - dumplings
     - gyoza
+    - dumplings_gyoza
 
 model:
   pretrained: nateraw/vit-base-food101
@@ -18,8 +19,3 @@ strength:
 
 output:
   path: data/vit/food101/dumplings_gyoza_weighted.jsonl
-
-runtime:
-  log_level: INFO
-  tqdm_desc: Calculating initial strengths
-  log_every_image: false
