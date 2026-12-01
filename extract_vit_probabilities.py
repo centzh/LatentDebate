@@ -1,9 +1,6 @@
 import argparse
 import json
-import logging
 import math
-import os
-import warnings
 from pathlib import Path
 import time
 
@@ -16,7 +13,6 @@ from transformers import AutoImageProcessor, AutoModelForImageClassification
 from transformers.utils import logging
 
 from huggingface_hub import login
-from huggingface_hub.utils import disable_progress_bars
 
 logging.set_verbosity_error()
 logger = logging.get_logger(__name__)
@@ -205,7 +201,6 @@ def main():
 
             # Extract attention weights if specified in config
             if extract_attention_weights:
-                logger.info("Extracting attention weights")
                 weights = get_weights(
                     model,
                     initial_strengths,
@@ -228,8 +223,8 @@ def main():
                 data["weights"] = weights.tolist()
             f.write(json.dumps(data) + "\n")
 
-    logger.info("Completed writing initial strengths to %s", output_path.resolve())
-    logger.info("Time taken: %s", time.time() - start_time)
+    print(f"Completed writing initial strengths to %s", output_path.resolve())
+    print(f"Time taken: {time.time() - start_time:.1f}")
 
 if __name__ == "__main__":
     main()
