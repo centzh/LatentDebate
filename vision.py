@@ -166,10 +166,22 @@ def plot_stem(dataset: str, stem: str, *, compare: bool) -> None:
             raise SystemExit(
                 f'Weight shape {weights.shape} does not match strengths {raw.shape} for {stem}'
             )
-        predictions = run_table1.predict_all(raw, config, None, None)
+        predictions = run_table1.predict_all(
+            raw,
+            config,
+            None,
+            None,
+            include_full_attention=False,
+        )
         output_dir = ROOT / 'vit_results' / dataset / f'{stem}_compared'
     else:
-        predictions = run_table1.predict_all(raw, config, None, weights)
+        predictions = run_table1.predict_all(
+            raw,
+            config,
+            None,
+            weights,
+            include_full_attention=stem.endswith('_weighted'),
+        )
         output_dir = ROOT / 'vit_results' / dataset / stem
 
     output_dir.mkdir(parents=True, exist_ok=True)

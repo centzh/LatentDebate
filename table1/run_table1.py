@@ -201,7 +201,14 @@ def _sign_from_cls(matrix: np.ndarray) -> np.ndarray:
     return np.select([cls >= 0, cls < 0], [1, -1], default=0).astype(np.int8)
 
 
-def predict_all(raw, config, output_dir: Path | None = None, weights=None):
+def predict_all(
+    raw,
+    config,
+    output_dir: Path | None = None,
+    weights=None,
+    *,
+    include_full_attention: bool = False,
+):
     rng = random.Random(config['random_seed'])
     inputs = raw
     n_tokens, n_layers = inputs.shape[1], inputs.shape[2]
@@ -214,13 +221,19 @@ def predict_all(raw, config, output_dir: Path | None = None, weights=None):
     average_pred = np.where(inputs.mean(axis=(1, 2)) >= 0, 1, -1).astype(np.int8)
     majority_pred = np.where(majority, 1, -1).astype(np.int8)
 
-    latent_debate = propagate(inputs, attention_weights=weights)
-    quadratic = propagate(inputs, quadratic=True, attention_weights=weights)
-    cls_patch_only = propagate(inputs, cls_patch_only=True, attention_weights=weights)
-    cls_only = propagate(inputs, cls_only=True, attention_weights=weights)
-    weighted = propagate(inputs, weighted=True, attention_weights=weights)
-    cls_attention = propagate(inputs, cls_attention=True, attention_weights=weights)
-    full_attention = propagate(inputs, full_attention=True, attention_weights=weights)
+    weight_kwargs = {
+        'attention_weights': weights,
+        'use_attention_weights': weights is not None,
+    }
+    latent_debate = propagate(inputs, linear=True, **weight_kwargs)
+    quadratic = propagate(inputs, quadratic=True, **weight_kwargs)
+    cls_patch_only = propagate(inputs, cls_patch_only=True, **weight_kwargs)
+    cls_only = propagate(inputs, cls_only=True, **weight_kwargs)
+    weighted = propagate(inputs, linear=True, **weight_kwargs)
+    cls_attention = propagate(inputs, cls_attention=True, full_attention=False, **weight_kwargs)
+    full_attention = None
+    if include_full_attention:
+        full_attention = propagate(inputs, full_attention=True, **weight_kwargs)
 
     unweighted_pred = _sign_from_cls(raw)
     inputs_pred = _sign_from_cls(inputs)
@@ -230,8 +243,7 @@ def predict_all(raw, config, output_dir: Path | None = None, weights=None):
     cls_only_pred = _sign_from_cls(cls_only)
     weighted_pred = _sign_from_cls(weighted)
     cls_attention_pred = _sign_from_cls(cls_attention)
-    full_attention_pred = _sign_from_cls(full_attention)
-    
+
     by_method = {
         'Random': random_pred,
         'Average': average_pred,
@@ -244,13 +256,14 @@ def predict_all(raw, config, output_dir: Path | None = None, weights=None):
         'CLS only': cls_only_pred,
         'Weighted': weighted_pred,
         'Attention CLS': cls_attention_pred,
-        'Full Attention': full_attention_pred,
     }
+    if include_full_attention:
+        by_method['Full Attention'] = _sign_from_cls(full_attention)
 
-    unknown = [m for m in config['methods'] if m not in by_method]
+    unknown = [m for m in config['methods'] if m not in by_method and m != 'Full Attention']
     if unknown:
         raise ValueError(f'Unsupported methods in config: {unknown}')
-    return {m: by_method[m] for m in config['methods']}
+    return {m: by_method[m] for m in config['methods'] if m in by_method}
 
 
 def make_table(rows, config):
@@ -260,13 +273,18 @@ def make_table(rows, config):
         for method in config['methods']:
             cells = [
                 next(
-                    r for r in rows
-                    if r['model'] == model['name']
-                    and r['method'] == method
-                    and r['dataset'] == ds
+                    (
+                        r for r in rows
+                        if r['model'] == model['name']
+                        and r['method'] == method
+                        and r['dataset'] == ds
+                    ),
+                    None,
                 )
                 for ds in datasets
             ]
+            if any(cell is None for cell in cells):
+                continue
             mean = sum(percentage(c['consistent'], c['n']) for c in cells) / Decimal(len(cells))
             row = {'model': model['name'], 'method': method}
             row.update({
@@ -364,7 +382,7 @@ def cls_patch_supporter_ablation_metrics(
 ) -> tuple[float, np.ndarray]:
     """Flip rate on the ablated subset (positives or negatives) and CLS final strengths."""
     ablated_raw = ablate_supporter_strengths(raw, threshold, ablate_above=ablate_above)
-    propagated = propagate(ablated_raw)
+    propagated = propagate(ablated_raw, linear=True)
     ablated_pred = _sign_from_cls(propagated)
     if ablate_above:
         subset_mask = cls_patch_only_pred == 1
@@ -549,12 +567,32 @@ def score_input(
     plot_max_examples: int | None = VISION_PLOT_MAX_EXAMPLES,
 ):
     raw, llm, answer_texts, ground_truth, ground_truth_texts, weights = load_input(path, config)
+    weighted_run = path.stem.endswith('_weighted')
+    if weights is None:
+        sidecar = path.with_name(f'{path.stem}_weighted.jsonl')
+        if not sidecar.is_file():
+            raise FileNotFoundError(
+                f'{path.name} has no attention weights and {sidecar.name} is missing'
+            )
+        _, _, _, _, _, weights = load_input(sidecar, config)
+    if weights is None:
+        raise ValueError(f'{path.name} is missing attention weights')
+    if weights.shape[0] != raw.shape[0]:
+        raise ValueError(
+            f'Attention weights have {weights.shape[0]} records, strengths have {raw.shape[0]}'
+        )
     plot_comparisons = plot or plot_method is not None or plot_vit_gt_mismatch
     plot_output = output_dir if plot_comparisons else None
     vision_images = None
     if plot_output is not None:
         vision_images = load_vision_image_dataset(config)
-    predictions = predict_all(raw, config, plot_output, weights)
+    predictions = predict_all(
+        raw,
+        config,
+        plot_output,
+        weights,
+        include_full_attention=weighted_run,
+    )
     analyze_cls_patch_supporter_ablation(raw, output_dir, quiet=True)
     if plot_output is not None:
         plot_predictions = _predictions_for_plots(predictions, plot_method)
@@ -603,7 +641,7 @@ def score_input(
     write_predictions(output_dir, model_name, dataset_name, llm, predictions)
     print(
         f'{model_name} / {dataset_name}: n={len(llm)}, '
-        f'tokens={tokens}, {len(config["methods"])} methods scored',
+        f'tokens={tokens}, {len(predictions)} methods scored',
         flush=True,
     )
     return consistency_rows(model_name, dataset_name, file, tokens, llm, predictions, config)

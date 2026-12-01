@@ -241,7 +241,7 @@ def plot_label_zero_instances(
     plot_dir = Path(output_dir) / 'label_zero_instances'
     plot_dir.mkdir(parents=True, exist_ok=True)
 
-    latent = propagate(raw)
+    latent = propagate(raw, linear=True)
     quadratic = propagate(raw, quadratic=True)
     cls_only = propagate(raw, cls_only=True)
     panels = [
@@ -318,21 +318,22 @@ def _subsample_indices(indices: np.ndarray, max_count: int) -> np.ndarray:
 def _output_for_method(method: str, strengths: np.ndarray, attention_weights=None) -> np.ndarray:
     """Propagated token-layer tensor. Attention weights are optional and passed through."""
     name = method.lower()
-    kwargs = {'attention_weights': attention_weights}
+    kwargs = {
+        'attention_weights': attention_weights,
+        'use_attention_weights': attention_weights is not None,
+    }
     if 'full attention' in name:
         return propagate(strengths, full_attention=True, **kwargs)
     if 'attention cls' in name:
-        return propagate(strengths, cls_attention=True, **kwargs)
+        return propagate(strengths, cls_attention=True, full_attention=False, **kwargs)
     if 'quadratic' in name:
         return propagate(strengths, quadratic=True, **kwargs)
     if 'patch only' in name and 'cls' in name:
         return propagate(strengths, cls_patch_only=True, **kwargs)
     if 'cls only' in name:
         return propagate(strengths, cls_only=True, **kwargs)
-    if name == 'weighted':
-        return propagate(strengths, weighted=True, **kwargs)
-    if 'latent' in name or 'debate' in name:
-        return propagate(strengths, **kwargs)
+    if name == 'weighted' or 'latent' in name or 'debate' in name:
+        return propagate(strengths, linear=True, **kwargs)
     return strengths
 
 
