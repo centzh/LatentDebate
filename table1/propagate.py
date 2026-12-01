@@ -1,6 +1,21 @@
 """Token-layer strength propagation used by Table 1 predictions and plots."""
 import numpy as np
 
+_ATTENTION_TEMPERATURE = 0.5
+
+
+def _attention_scores(logits: np.ndarray) -> np.ndarray:
+    """Sigmoid of logits centered on each record and layer. Shape is unchanged."""
+    centered = logits - logits.mean(axis=(1, 2), keepdims=True)
+    scaled = np.clip(centered / _ATTENTION_TEMPERATURE, -60, 60)
+    return 1.0 / (1.0 + np.exp(-scaled))
+
+
+def _weighted_mean(values: np.ndarray, weights: np.ndarray) -> np.ndarray:
+    denom = weights.sum(axis=1)
+    denom = np.where(np.abs(denom) < 1e-12, 1e-12, denom)
+    return (values * weights).sum(axis=1) / denom
+
 def propagate(
     initial,
     cls_only=False,
@@ -26,6 +41,7 @@ def propagate(
             )
         # (records, layers, query, key) -> (records, query, key, layers)
         attention_weights = np.transpose(attention_weights, (0, 2, 3, 1))
+        attention_weights = _attention_scores(attention_weights)
 
     if use_attention_weights and cls_attention:
         if attention_weights is None:
@@ -67,16 +83,20 @@ def propagate(
             # Cross-layer architectures
             elif cls_attention:
                 if token == 0 and layer > 0:
-                    energy += final[:, :, layer - 1].sum(axis=1)
-    
+                    prev = final[:, :, layer - 1]
+                    if attention_weights is None:
+                        energy += prev.mean(axis=1)
+                    else:
+                        energy += _weighted_mean(prev, attention_weights[:, 0, :, layer])
+
             elif full_attention:
                 if attention_weights is None:
                     raise ValueError('full_attention requires attention_weights')
                 if layer > 0:
-                    weights = attention_weights[:, token, :, layer]
-                    denom = weights.sum(axis=1)
-                    denom = np.where(np.abs(denom) < 1e-12, 1e-12, denom)
-                    energy += (final[:, :, layer - 1] * weights).sum(axis=1) / denom
+                    energy += _weighted_mean(
+                        final[:, :, layer - 1],
+                        attention_weights[:, token, :, layer],
+                    )
 
             else:
                 raise ValueError(f"Invalid architecture")

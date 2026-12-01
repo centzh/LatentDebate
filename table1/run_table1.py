@@ -225,11 +225,10 @@ def predict_all(
         'attention_weights': weights,
         'use_attention_weights': weights is not None,
     }
-    latent_debate = propagate(inputs, linear=True, **weight_kwargs)
-    quadratic = propagate(inputs, quadratic=True, **weight_kwargs)
-    cls_patch_only = propagate(inputs, cls_patch_only=True, **weight_kwargs)
     cls_only = propagate(inputs, cls_only=True, **weight_kwargs)
-    weighted = propagate(inputs, linear=True, **weight_kwargs)
+    cls_patch_only = propagate(inputs, cls_patch_only=True, **weight_kwargs)
+    linear = propagate(inputs, linear=True, **weight_kwargs)
+    quadratic = propagate(inputs, quadratic=True, **weight_kwargs)
     cls_attention = propagate(inputs, cls_attention=True, full_attention=False, **weight_kwargs)
     full_attention = None
     if include_full_attention:
@@ -237,11 +236,10 @@ def predict_all(
 
     unweighted_pred = _sign_from_cls(raw)
     inputs_pred = _sign_from_cls(inputs)
-    latent_debate_pred = _sign_from_cls(latent_debate)
+    linear_pred = _sign_from_cls(linear)
     quadratic_pred = _sign_from_cls(quadratic)
     cls_patch_only_pred = _sign_from_cls(cls_patch_only)
     cls_only_pred = _sign_from_cls(cls_only)
-    weighted_pred = _sign_from_cls(weighted)
     cls_attention_pred = _sign_from_cls(cls_attention)
 
     by_method = {
@@ -250,11 +248,10 @@ def predict_all(
         'Majority Voting': majority_pred,
         'Raw': unweighted_pred,
         'Input': inputs_pred,
-        'Latent Debate -- w/o token weight': latent_debate_pred,
-        'Quadratic': quadratic_pred,
-        'CLS Patch only': cls_patch_only_pred,
         'CLS only': cls_only_pred,
-        'Weighted': weighted_pred,
+        'CLS Patch only': cls_patch_only_pred,
+        'Linear': linear_pred,
+        'Quadratic': quadratic_pred,
         'Attention CLS': cls_attention_pred,
     }
     if include_full_attention:
