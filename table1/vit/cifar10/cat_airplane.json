@@ -15,11 +15,10 @@
     "Average",
     "Majority Voting",
     "Raw",
-    "Latent Debate -- w/o token weight",
+    "Linear",
     "Quadratic",
     "CLS Patch only",
     "CLS only",
-    "Weighted",
     "Attention CLS",
     "Full Attention"
   ],

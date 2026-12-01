@@ -15,18 +15,23 @@
     "Average",
     "Majority Voting",
     "Raw",
-    "Latent Debate -- w/o token weight",
+    "Linear",
     "Quadratic",
     "CLS Patch only",
     "CLS only"
   ],
   "datasets": [
-    {"name": "imagenet_1k", "tokens": 6}
+    {
+      "name": "imagenet_1k",
+      "tokens": 6
+    }
   ],
   "models": [
     {
       "name": "clr4takeoff/swin-small-cifar10",
-      "files": ["airplane_ship.jsonl"]
+      "files": [
+        "airplane_ship.jsonl"
+      ]
     }
   ]
 }

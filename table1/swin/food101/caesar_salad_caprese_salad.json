@@ -23,18 +23,23 @@
     "Average",
     "Majority Voting",
     "Raw",
-    "Latent Debate -- w/o token weight",
+    "Linear",
     "Quadratic",
     "CLS Patch only",
     "CLS only"
   ],
   "datasets": [
-    {"name": "food101", "tokens": 6}
+    {
+      "name": "food101",
+      "tokens": 6
+    }
   ],
   "models": [
     {
       "name": "Neruoy/swin-finetuned-food101-e3",
-      "files": ["caesar_salad_caprese_salad.jsonl"]
+      "files": [
+        "caesar_salad_caprese_salad.jsonl"
+      ]
     }
   ]
 }

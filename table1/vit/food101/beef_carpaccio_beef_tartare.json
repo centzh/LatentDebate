@@ -24,11 +24,10 @@
     "Majority Voting",
     "Raw",
     "Input",
-    "Latent Debate -- w/o token weight",
+    "Linear",
     "Quadratic",
     "CLS Patch only",
     "CLS only",
-    "Weighted",
     "Attention CLS",
     "Full Attention"
   ],
