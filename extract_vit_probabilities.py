@@ -61,7 +61,6 @@ def get_label_name(dataset, label_idx: int) -> str:
     return dataset.features.get("label").int2str(label_idx)
 
 
-def select_dataset(dataset, include_classes: list[str] | None):
     if not include_classes:
         return dataset
     allowed = {get_label(dataset, name) for name in include_classes}
@@ -129,6 +128,20 @@ def parse_args():
 def main():
     args = parse_args()
     cfg = load_config(args.config)
+    check_config(cfg)
+
+    # Extract config values
+    hub_id = cfg.get("dataset", {}).get("hub_id")
+    split = cfg.get("dataset", {}).get("split")
+    include_classes = cfg.get("dataset", {}).get("include_classes")
+    positive_class = cfg.get("strength", {}).get("positive_class")
+    negative_class = cfg.get("strength", {}).get("negative_class")
+    extract_attention_weights = bool(cfg["strength"].get("extract_attention_weights", False))
+    model_pretrained = cfg.get("model", {}).get("pretrained")
+    model_device_map = cfg.get("model", {}).get("device_map")
+    output_path = cfg.get("output", {}).get("path")
+
+    # Login to Hugging Face
     login()
 
     # Load dataset
