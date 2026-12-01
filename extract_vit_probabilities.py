@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 import argparse
 import json
 import logging
@@ -8,50 +6,19 @@ import os
 import warnings
 from pathlib import Path
 
-os.environ.setdefault("HF_HUB_VERBOSITY", "error")
-os.environ.setdefault("TRANSFORMERS_VERBOSITY", "error")
-os.environ.setdefault("DATASETS_VERBOSITY", "error")
-
-_QUIET_LOGGERS = (
-    "httpx",
-    "httpx2",
-    "httpcore",
-    "huggingface_hub",
-    "datasets",
-    "transformers",
-    "urllib3",
-    "filelock",
-    "torch",
-    "torch.distributed",
-    "torch.distributed.elastic",
-    "torch.distributed.elastic.multiprocessing.redirects",
-)
-
-
-def _quiet_library_logs() -> None:
-    warnings.filterwarnings(
-        "ignore",
-        message="NOTE: Redirects are currently not supported",
-    )
-    for name in _QUIET_LOGGERS:
-        logging.getLogger(name).setLevel(logging.ERROR)
-
-
-_quiet_library_logs()
-
 import numpy as np
 import torch
 import yaml
 from datasets import load_dataset
 from tqdm import tqdm
 from transformers import AutoImageProcessor, AutoModelForImageClassification
-from transformers.utils import logging as transformers_logging
+from transformers.utils import logging
 
 from huggingface_hub import login
 from huggingface_hub.utils import disable_progress_bars
 
-transformers_logging.set_verbosity_error()
-disable_progress_bars()
+logging.set_verbosity_error()
+logger = logging.get_logger(__name__)
 
 HERE = Path(__file__).resolve().parent
 
@@ -137,9 +104,6 @@ def parse_args():
 def main():
     args = parse_args()
     cfg = load_config(args.config)
-    logging.basicConfig(level=logging.INFO)
-    _quiet_library_logs()
-    logger = logging.getLogger(__name__)
     login()
 
     hub_id = cfg["dataset"]["hub_id"]
