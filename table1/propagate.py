@@ -43,11 +43,11 @@ def propagate(
         attention_weights = np.transpose(attention_weights, (0, 2, 3, 1))
         attention_weights = _attention_scores(attention_weights)
 
-    if use_attention_weights and cls_attention:
-        if attention_weights is None:
-            raise ValueError('use_attention_weights requires attention_weights')
-        # CLS query row, aligned with (records, tokens, layers).
-        initial = initial * attention_weights[:, 0, :, :]
+    # if use_attention_weights:
+    #     if attention_weights is None:
+    #         raise ValueError('use_attention_weights requires attention_weights')
+    #     # CLS query row, aligned with (records, tokens, layers).
+    #     initial = initial * attention_weights[:, 0, :, :]
 
     for layer in range(num_layers):
         for token in range(num_tokens-1, -1, -1):
@@ -109,3 +109,37 @@ def propagate(
             final[:, token, layer] = agg_strength + (1 - agg_strength_abs)*initial[:, token, layer]
 
     return final
+
+def propagate_at_location(strengths, t, l, linear=False, quadratic=False, cls_attention=False, full_attention=False, attention_weights=None, use_attention_weights=False):
+
+    num_tokens, num_layers = strengths.shape
+    final = strengths.copy()
+    if linear:
+        # Resolve the layer that the target token is on first
+        for i in range(t-1, -1, -1):
+            energy = 0 
+            try:
+                energy += final[i+1, l]
+            except:
+                from IPython import embed; embed()
+            
+        if l < num_layers - 1:
+            for layer in range(l + 1, num_layers):
+                for token in range(num_tokens - 1, -1, -1):
+                    energy = 0
+                    if token + 1 < num_tokens:
+                        energy += final[token + 1, layer]
+                    if token == 0 and layer > 0:
+                        energy += final[token, layer - 1]
+
+                    agg_strength = np.tanh(energy)
+                    agg_strength_abs = np.tanh(np.abs(energy))
+                    try:
+                        final[t, l] = agg_strength + (1 - agg_strength_abs)*strengths[t, l]
+                    except:
+                        print(f"Error at location {t}, {l}")
+                        from IPython import embed; embed()
+
+    return final
+            
+        

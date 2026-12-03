@@ -228,6 +228,7 @@ def predict_all(
     cls_only = propagate(inputs, cls_only=True, **weight_kwargs)
     cls_patch_only = propagate(inputs, cls_patch_only=True, **weight_kwargs)
     linear = propagate(inputs, linear=True, **weight_kwargs)
+    debate_weighted = propagate(inputs, linear=True, **weight_kwargs)
     quadratic = propagate(inputs, quadratic=True, **weight_kwargs)
     cls_attention = propagate(inputs, cls_attention=True, full_attention=False, **weight_kwargs)
     full_attention = None
@@ -237,6 +238,7 @@ def predict_all(
     unweighted_pred = _sign_from_cls(raw)
     inputs_pred = _sign_from_cls(inputs)
     linear_pred = _sign_from_cls(linear)
+    debate_weighted_pred = _sign_from_cls(debate_weighted)
     quadratic_pred = _sign_from_cls(quadratic)
     cls_patch_only_pred = _sign_from_cls(cls_patch_only)
     cls_only_pred = _sign_from_cls(cls_only)
@@ -251,6 +253,7 @@ def predict_all(
         'CLS only': cls_only_pred,
         'CLS Patch only': cls_patch_only_pred,
         'Linear': linear_pred,
+        'Weighted': debate_weighted_pred,
         'Quadratic': quadratic_pred,
         'Attention CLS': cls_attention_pred,
     }
@@ -604,6 +607,7 @@ def score_input(
                 vision_images,
                 max_examples=plot_max_examples,
                 weights=weights,
+                weighted_run=weighted_run,
             )
             plot_prediction_disagreements(
                 raw,
@@ -615,6 +619,7 @@ def score_input(
                 vision_images,
                 max_examples=plot_max_examples,
                 weights=weights,
+                weighted_run=weighted_run,
             )
         if plot_vit_gt_mismatch:
             if dataset_label_feature(config) is None:
@@ -634,6 +639,7 @@ def score_input(
                 vision_images,
                 max_examples=plot_max_examples,
                 weights=weights,
+                weighted_run=weighted_run,
             )
     write_predictions(output_dir, model_name, dataset_name, llm, predictions)
     print(
