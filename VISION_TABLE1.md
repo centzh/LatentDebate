@@ -44,7 +44,7 @@ uv run vision.py run food101 --weighted   # extract, then score every weighted p
 
 ## Plots
 
-Each figure has the image in the left column. An unweighted plot shows raw strengths, the tensor that method consumes, and that method's output. A weighted plot shows raw, raw times the attention weights, and that masked tensor after propagation. At most 10 instances per method. Agreements, disagreements, and ViT-versus-ground-truth mismatches are all written.
+`plot` writes every image where the ViT head and the ground truth are the two classes of the pair and they disagree. A head answer outside the pair, such as clam chowder on a dumplings/gyoza run, is left out. It does not write agreement or disagreement figures. Linear, Quadratic, and Full Attention are drawn on one figure. An unweighted figure has raw input and the propagated output. A weighted figure adds the input after the CLS attention-row scaling. Full Attention is included only for a weighted run.
 
 ```bash
 uv run vision.py plot food101 caesar_salad_caprese_salad

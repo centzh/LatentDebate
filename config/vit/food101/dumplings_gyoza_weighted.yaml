@@ -6,8 +6,7 @@ dataset:
   include_classes:
     - dumplings
     - gyoza
-    - dumplings_gyoza
-
+    
 model:
   pretrained: nateraw/vit-base-food101
   device_map: cpu

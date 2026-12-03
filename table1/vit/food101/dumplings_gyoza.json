@@ -25,6 +25,7 @@
     "Raw",
     "Input",
     "Linear",
+    "Weighted",
     "Quadratic",
     "CLS Patch only",
     "CLS only",

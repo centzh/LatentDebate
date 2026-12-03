@@ -16,6 +16,7 @@
     "Majority Voting",
     "Raw",
     "Linear",
+    "Weighted",
     "Quadratic",
     "CLS Patch only",
     "CLS only",

@@ -10,9 +10,9 @@ import numpy as np
 from tqdm import tqdm
 
 try:
-    from propagate import propagate
+    from propagate import _attention_scores, propagate
 except ImportError:
-    from table1.propagate import propagate
+    from table1.propagate import _attention_scores, propagate
 
 VISION_PLOT_MAX_EXAMPLES = 10
 VISION_AGREEMENT_PLOT_MAX = VISION_PLOT_MAX_EXAMPLES  # backwards-compatible alias
@@ -134,6 +134,16 @@ def _vision_row_to_array(row) -> np.ndarray:
     return np.clip(arr, 0.0, 1.0)
 
 
+def _show_layer_axis(ax, title: str, cls_value: float) -> None:
+    """Keep the layer name and print the CLS strength under the patches."""
+    ax.set_title(title, fontsize=8)
+    ax.set_xlabel(f'CLS {cls_value:+.2f}', fontsize=7)
+    ax.set_xticks([])
+    ax.set_yticks([])
+    for spine in ax.spines.values():
+        spine.set_visible(False)
+
+
 def _upsample_patch_grid(patch: np.ndarray, height: int, width: int) -> np.ndarray:
     from scipy.ndimage import zoom
 
@@ -206,11 +216,10 @@ def _plot_instance_spatial_heatmaps(
                     vmax=vmax,
                     aspect='equal',
                 )
+            layer_title = ''
             if row_i == 0:
-                ax.set_title(layer_names[layer] if layer_names else f'L{layer}', fontsize=9)
-            else:
-                ax.set_title('', fontsize=9)
-            ax.axis('off')
+                layer_title = layer_names[layer] if layer_names else f'L{layer}'
+            _show_layer_axis(ax, layer_title, float(sample[0, layer]))
 
     if mappable is not None:
         add_strength_colorbar(fig, mappable, right=0.92, bottom=0.08, height=0.78, layout_top=0.94)
@@ -219,6 +228,111 @@ def _plot_instance_spatial_heatmaps(
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fig.suptitle(suptitle, fontsize=11, y=0.98)
     plt.savefig(out_path, dpi=200, bbox_inches='tight')
+    plt.close(fig)
+
+
+def _plot_grouped_spatial(
+    idx: int,
+    groups: list[tuple[str, list[tuple[str, np.ndarray]]]],
+    vision_images,
+    out_path: Path,
+    suptitle: str,
+    *,
+    patch_grid: int = 14,
+) -> None:
+    """One chart. Each method is its own block of rows, with a gap between blocks."""
+    import matplotlib.pyplot as plt
+
+    first = groups[0][1][0][1]
+    n_tokens, n_layers = first.shape[1], first.shape[2]
+    n_patches = patch_grid * patch_grid
+    if n_tokens != n_patches + 1:
+        return
+
+    ref_image = _vision_row_to_array(vision_images[idx]) if vision_images is not None else None
+    patch_indices = np.arange(1, n_patches + 1)
+    n_cols = n_layers + 1
+    total_rows = sum(len(rows) for _, rows in groups)
+    fig = plt.figure(figsize=(1.7 * n_cols, 1.75 * total_rows + 0.35 * len(groups)))
+    outer = fig.add_gridspec(len(groups), 1, hspace=0.55)
+    mappable = None
+
+    for group_i, (method, rows) in enumerate(groups):
+        inner = outer[group_i].subgridspec(len(rows), n_cols, wspace=0.04, hspace=0.45)
+        for row_i, (row_title, tensor) in enumerate(rows):
+            image_ax = fig.add_subplot(inner[row_i, 0])
+            if ref_image is not None:
+                image_ax.imshow(ref_image, aspect='equal')
+            else:
+                image_ax.text(0.5, 0.5, f'Instance {idx}', ha='center', va='center')
+            image_ax.set_title(method if row_i == 0 else '', fontsize=8)
+            image_ax.set_xlabel(row_title, fontsize=7)
+            image_ax.set_xticks([])
+            image_ax.set_yticks([])
+            sample = tensor[idx]
+            for layer in range(n_layers):
+                ax = fig.add_subplot(inner[row_i, layer + 1])
+                patch_map = sample[patch_indices, layer].reshape(patch_grid, patch_grid)
+                if ref_image is not None:
+                    h, w = ref_image.shape[:2]
+                    ax.imshow(ref_image, aspect='equal')
+                    overlay = _upsample_patch_grid(patch_map, h, w)
+                    mappable = ax.imshow(
+                        overlay, cmap='coolwarm', vmin=-1.0, vmax=1.0, alpha=0.55, aspect='equal',
+                    )
+                else:
+                    mappable = ax.imshow(
+                        patch_map, cmap='coolwarm', vmin=-1.0, vmax=1.0, aspect='equal',
+                    )
+                layer_title = f'L{layer}' if group_i == 0 and row_i == 0 else ''
+                _show_layer_axis(ax, layer_title, float(sample[0, layer]))
+
+    if mappable is not None:
+        add_strength_colorbar(fig, mappable, right=0.92, bottom=0.06, height=0.84, layout_top=0.93)
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.suptitle(suptitle, fontsize=11, y=0.995)
+    plt.savefig(out_path, dpi=120, bbox_inches='tight')
+    plt.close(fig)
+
+
+def _plot_grouped_tokens(
+    idx: int,
+    groups: list[tuple[str, list[tuple[str, np.ndarray]]]],
+    vision_images,
+    out_path: Path,
+    suptitle: str,
+) -> None:
+    """Token-layer view of the same grouped rows."""
+    import matplotlib.pyplot as plt
+
+    total_rows = sum(len(rows) for _, rows in groups)
+    fig = plt.figure(figsize=(14, 2.4 * total_rows + 0.3 * len(groups)))
+    outer = fig.add_gridspec(len(groups), 1, hspace=0.45)
+    last_im = None
+    for group_i, (method, rows) in enumerate(groups):
+        inner = outer[group_i].subgridspec(len(rows), 2, wspace=0.08, hspace=0.25)
+        for row_i, (row_title, tensor) in enumerate(rows):
+            image_ax = fig.add_subplot(inner[row_i, 0])
+            if vision_images is not None:
+                image = vision_images[idx]
+                image_ax.imshow(np.asarray(image.get('img') or image.get('image')))
+            else:
+                image_ax.text(0.5, 0.5, f'Instance {idx}', ha='center', va='center')
+            image_ax.set_title(f'{method} — {row_title}' if row_i == 0 else row_title, fontsize=9)
+            image_ax.axis('off')
+            heat_ax = fig.add_subplot(inner[row_i, 1])
+            last_im = heat_ax.imshow(
+                tensor[idx].T, cmap='coolwarm', vmin=-1, vmax=1, aspect='auto',
+            )
+            heat_ax.set_xlabel('Token')
+            heat_ax.set_ylabel('Layer')
+            heat_ax.invert_yaxis()
+    fig.suptitle(suptitle, fontsize=11)
+    if last_im is not None:
+        add_strength_colorbar(fig, last_im, bottom=0.06, height=0.84, layout_top=0.94)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    plt.savefig(out_path, dpi=120, bbox_inches='tight')
     plt.close(fig)
 
 
@@ -246,7 +360,7 @@ def plot_label_zero_instances(
     cls_only = propagate(raw, cls_only=True)
     panels = [
         ('Raw', raw),
-        ('Latent Debate', latent),
+        ('Linear', latent),
         ('Quadratic', quadratic),
         ('CLS only', cls_only),
     ]
@@ -315,12 +429,20 @@ def _subsample_indices(indices: np.ndarray, max_count: int) -> np.ndarray:
     return indices[positions]
 
 
-def _output_for_method(method: str, strengths: np.ndarray, attention_weights=None) -> np.ndarray:
+def _output_for_method(
+    method: str,
+    strengths: np.ndarray,
+    attention_weights=None,
+    *,
+    use_attention_weights: bool | None = None,
+) -> np.ndarray:
     """Propagated token-layer tensor. Attention weights are optional and passed through."""
     name = method.lower()
+    if use_attention_weights is None:
+        use_attention_weights = attention_weights is not None
     kwargs = {
         'attention_weights': attention_weights,
-        'use_attention_weights': attention_weights is not None,
+        'use_attention_weights': use_attention_weights,
     }
     if 'full attention' in name:
         return propagate(strengths, full_attention=True, **kwargs)
@@ -332,7 +454,7 @@ def _output_for_method(method: str, strengths: np.ndarray, attention_weights=Non
         return propagate(strengths, cls_patch_only=True, **kwargs)
     if 'cls only' in name:
         return propagate(strengths, cls_only=True, **kwargs)
-    if name == 'weighted' or 'latent' in name or 'debate' in name:
+    if name == 'linear' or name == 'weighted' or 'latent' in name or 'debate' in name:
         return propagate(strengths, linear=True, **kwargs)
     return strengths
 
@@ -381,6 +503,79 @@ def activation_rows(
         ('Input', raw),
         ('Output', _output_for_method(method, raw)),
     ]
+
+
+def _cls_weighted_input(raw: np.ndarray, weights: np.ndarray) -> np.ndarray:
+    """Strengths scaled by the sigmoid CLS attention row. Shape matches raw."""
+    scores = _attention_scores(np.transpose(weights, (0, 2, 3, 1)))
+    return raw * scores[:, 0, :, :]
+
+
+def _is_full_attention(method: str) -> bool:
+    return 'full attention' in method.lower()
+
+
+def _plot_methods(predictions: dict[str, np.ndarray], *, weighted_run: bool) -> list[str]:
+    """Linear, Quadratic, and Full Attention. Full Attention is weighted-only."""
+    methods = []
+    for method in predictions:
+        name = method.strip().lower()
+        if name not in {'linear', 'quadratic'} and not _is_full_attention(method):
+            continue
+        if _is_full_attention(method) and not weighted_run:
+            continue
+        methods.append(method)
+    return methods
+
+
+def _method_row_groups(
+    methods: list[str],
+    raw: np.ndarray,
+    weights: np.ndarray | None,
+    *,
+    weighted_run: bool,
+) -> list[tuple[str, list[tuple[str, np.ndarray]]]]:
+    """Raw, optional weighted input, then that input after propagation."""
+    groups = []
+    weighted_input = None
+    if weighted_run:
+        if weights is None:
+            raise ValueError('A weighted plot needs attention weights')
+        weighted_input = _cls_weighted_input(raw, weights)
+    for method in methods:
+        if not weighted_run:
+            groups.append((method, [
+                ('Raw input', raw),
+                ('Propagated', _output_for_method(method, raw)),
+            ]))
+            continue
+        if _is_full_attention(method):
+            # The input is already scaled, so the pool must not scale it again.
+            groups.append((method, [
+                ('Raw input', raw),
+                ('Weighted input', weighted_input),
+                ('Propagated', _output_for_method(
+                    method,
+                    weighted_input,
+                    attention_weights=weights,
+                    use_attention_weights=False,
+                )),
+            ]))
+            continue
+        # Strengths are already scaled, so do not scale them again.
+        # Attention CLS still needs the matrix for its pool.
+        propagated = _output_for_method(
+            method,
+            weighted_input,
+            attention_weights=weights if 'attention cls' in method.lower() else None,
+            use_attention_weights=False,
+        )
+        groups.append((method, [
+            ('Raw input', raw),
+            ('Weighted input', weighted_input),
+            ('Propagated', propagated),
+        ]))
+    return groups
 
 
 def matrix_for_method(method: str, raw: np.ndarray, weights: np.ndarray | None = None) -> np.ndarray:
@@ -461,6 +656,80 @@ def _plot_method_vs_vit_comparison(
         )
 
 
+def _plot_combined_prediction_comparisons(
+    raw,
+    llm,
+    predictions,
+    answer_texts,
+    config,
+    root: Path,
+    vision_images,
+    *,
+    agree: bool,
+    max_examples: int | None,
+    progress_desc: str,
+    suptitle: str,
+    weights,
+    weighted_run: bool,
+) -> dict[str, list[dict]]:
+    """One figure per instance. Every method is a separate block of rows."""
+    methods = _plot_methods(predictions, weighted_run=weighted_run)
+    if not methods:
+        _write_json(root / 'summary.json', {
+            'agreement' if agree else 'disagreement': True,
+            'max_examples': max_examples,
+            'methods_plotted': [],
+            'instances': [],
+        })
+        return {}
+
+    stacked = np.stack([predictions[method] for method in methods], axis=0)
+    if agree:
+        selected = np.flatnonzero(np.all(stacked == llm[None, :], axis=0))
+    else:
+        selected = np.flatnonzero(np.any(stacked != llm[None, :], axis=0))
+    if max_examples is not None and selected.size > max_examples:
+        selected = _subsample_indices(selected, max_examples)
+
+    groups = _method_row_groups(methods, raw, weights, weighted_run=weighted_run)
+    written: list[dict] = []
+    for idx in tqdm(selected, desc=progress_desc, unit='img'):
+        answer_class = answer_texts[int(idx)]
+        llm_ref = int(llm[int(idx)])
+        bucket = 'reference_zero' if llm_ref == 0 else 'reference_nonzero'
+        safe_answer = re.sub(r'[^\w\-.]+', '_', answer_class.lower()).strip('_') or 'unknown'
+        out_path = root / bucket / f'instance_{int(idx):05d}_{safe_answer}.png'
+        title = f'Instance {int(idx)} — {suptitle}'
+        _plot_grouped_tokens(int(idx), groups, vision_images, out_path, title)
+        if vision_images is not None and raw.shape[1] == _VIT_PATCH_GRID * _VIT_PATCH_GRID + 1:
+            _plot_grouped_spatial(
+                int(idx),
+                groups,
+                vision_images,
+                out_path.with_name(f'{out_path.stem}_spatial{out_path.suffix}'),
+                title,
+            )
+        written.append({
+            'index': int(idx),
+            'answer_class': answer_class,
+            'llm_label': llm_ref,
+            'llm_bucket': bucket,
+            'method_labels': {
+                method: int(predictions[method][int(idx)]) for method in methods
+            },
+            'path': str(out_path),
+        })
+
+    _write_json(root / 'summary.json', {
+        'agreement' if agree else 'disagreement': True,
+        'max_examples': max_examples,
+        'methods_plotted': methods,
+        'count': len(written),
+        'instances': written,
+    })
+    return {'all': written}
+
+
 def _plot_prediction_comparisons(
     raw: np.ndarray,
     llm: np.ndarray,
@@ -477,6 +746,7 @@ def _plot_prediction_comparisons(
     suptitle: str,
     weights: np.ndarray | None = None,
     compare: bool = False,
+    weighted_run: bool = False,
 ) -> dict[str, list[dict]]:
     root = Path(output_dir) / root_name
     root.mkdir(parents=True, exist_ok=True)
@@ -485,6 +755,23 @@ def _plot_prediction_comparisons(
         raise ValueError(
             f'Vision image count ({len(vision_images)}) != JSONL rows ({len(raw)}); '
             're-extract jsonl or fix vision_dataset in config'
+        )
+
+    if not compare:
+        return _plot_combined_prediction_comparisons(
+            raw,
+            llm,
+            predictions,
+            answer_texts,
+            config,
+            root,
+            vision_images,
+            agree=agree,
+            max_examples=max_examples,
+            progress_desc=progress_desc,
+            suptitle=suptitle,
+            weights=weights,
+            weighted_run=weighted_run,
         )
 
     for method, values in tqdm(predictions.items(), desc=progress_desc, unit='method'):
@@ -568,9 +855,11 @@ def plot_vit_ground_truth_mismatches(
     max_examples: int | None = VISION_PLOT_MAX_EXAMPLES,
     weights: np.ndarray | None = None,
     compare: bool = False,
+    weighted_run: bool = False,
 ) -> dict[str, list[dict]]:
-    """Figures where ViT classifier head answer != dataset ground truth (JSONL label)."""
-    mismatch_idx = np.flatnonzero(vit_labels != ground_truth)
+    """Figures where the head and the ground truth are the two classes of the pair, and they differ."""
+    in_pair = (vit_labels != 0) & (ground_truth != 0)
+    mismatch_idx = np.flatnonzero(in_pair & (vit_labels != ground_truth))
     if mismatch_idx.size == 0:
         summary = {method: [] for method in predictions if method.lower() not in _SKIP_BASELINE_METHODS}
         root = Path(output_dir) / 'vit_gt_mismatches'
@@ -596,6 +885,50 @@ def plot_vit_ground_truth_mismatches(
         if max_examples is not None and mismatch_idx.size > max_examples
         else mismatch_idx
     )
+
+    if not compare:
+        methods = _plot_methods(predictions, weighted_run=weighted_run)
+        groups = _method_row_groups(methods, raw, weights, weighted_run=weighted_run)
+        written: list[dict] = []
+        for idx in tqdm(plot_idx, desc='Plot ViT≠GT mismatches', unit='img'):
+            vit_name = answer_texts[int(idx)]
+            gt_name = ground_truth_texts[int(idx)]
+            safe_vit = re.sub(r'[^\w\-.]+', '_', vit_name.lower()).strip('_') or 'unknown'
+            safe_gt = re.sub(r'[^\w\-.]+', '_', gt_name.lower()).strip('_') or 'unknown'
+            out_path = root / f'instance_{int(idx):05d}_vit_{safe_vit}_gt_{safe_gt}.png'
+            title = (
+                f'Instance {int(idx)} — ViT head ≠ dataset ground truth '
+                f'(pred {vit_name} vs GT {gt_name})'
+            )
+            _plot_grouped_tokens(int(idx), groups, vision_images, out_path, title)
+            if vision_images is not None and raw.shape[1] == _VIT_PATCH_GRID * _VIT_PATCH_GRID + 1:
+                _plot_grouped_spatial(
+                    int(idx),
+                    groups,
+                    vision_images,
+                    out_path.with_name(f'{out_path.stem}_spatial{out_path.suffix}'),
+                    title,
+                )
+            written.append({
+                'index': int(idx),
+                'vit_answer_class': vit_name,
+                'vit_label': int(vit_labels[int(idx)]),
+                'ground_truth_class': gt_name,
+                'ground_truth_label': int(ground_truth[int(idx)]),
+                'method_labels': {
+                    method: int(predictions[method][int(idx)]) for method in methods
+                },
+                'path': str(out_path),
+            })
+        _write_json(root / 'summary.json', {
+            'vit_vs_ground_truth_mismatch': True,
+            'max_examples': max_examples,
+            'total_mismatches': int(mismatch_idx.size),
+            'methods_plotted': methods,
+            'count': len(written),
+            'instances': written,
+        })
+        return {'all': written}
 
     for method, values in tqdm(predictions.items(), desc='Plot ViT≠GT mismatches', unit='method'):
         if method.strip().lower() in _SKIP_BASELINE_METHODS:
@@ -665,6 +998,7 @@ def plot_prediction_disagreements(
     max_examples: int | None = VISION_PLOT_MAX_EXAMPLES,
     weights: np.ndarray | None = None,
     compare: bool = False,
+    weighted_run: bool = False,
 ) -> dict[str, list[dict]]:
     """One figure per disagreement: input image, ViT (raw) heatmap, method heatmap."""
     return _plot_prediction_comparisons(
@@ -682,6 +1016,7 @@ def plot_prediction_disagreements(
         suptitle='prediction disagreement',
         weights=weights,
         compare=compare,
+        weighted_run=weighted_run,
     )
 
 
@@ -853,6 +1188,7 @@ def plot_prediction_agreements(
     max_examples: int | None = VISION_PLOT_MAX_EXAMPLES,
     weights: np.ndarray | None = None,
     compare: bool = False,
+    weighted_run: bool = False,
 ) -> dict[str, list[dict]]:
     """Sample figures where ViT and method predictions match (same layout as disagreements)."""
     return _plot_prediction_comparisons(
@@ -870,4 +1206,5 @@ def plot_prediction_agreements(
         suptitle='prediction agreement',
         weights=weights,
         compare=compare,
+        weighted_run=weighted_run,
     )

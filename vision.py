@@ -3,9 +3,10 @@
 extract writes the JSONL. score runs Table 1 from that JSONL.
 run does both: extract, then score.
 
-plot writes agreement, disagreement, and ViT-vs-ground-truth figures.
-Add --compare to draw raw, the unweighted output, and the weighted output.
-A --weighted plot draws raw, raw*weights, and the weighted output.
+plot writes every mismatch where both the ViT head and the ground truth
+are the two classes of the pair. It does not write
+agreement or disagreement figures. Add --compare to draw raw, the unweighted
+output, and the weighted output on those mismatch figures.
 
 One pair (no plots):
 
@@ -58,7 +59,11 @@ def parse_args() -> argparse.Namespace:
     commands.add_parser('extract', parents=[common], help='write JSONL strengths only')
     commands.add_parser('score', parents=[common], help='score Table 1 from existing JSONL')
     commands.add_parser('run', parents=[common], help='extract probabilities, then score Table 1')
-    plot = commands.add_parser('plot', parents=[common], help='plot agreements, disagreements, and mismatches')
+    plot = commands.add_parser(
+        'plot',
+        parents=[common],
+        help='plot mismatches where both labels are the two classes of the pair',
+    )
     plot.add_argument(
         '--compare',
         action='store_true',
@@ -187,17 +192,11 @@ def plot_stem(dataset: str, stem: str, *, compare: bool) -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
     images = run_table1.load_vision_image_dataset(config)
     print(f'Plotting {output_dir.relative_to(ROOT)}', flush=True)
-    plots.plot_prediction_agreements(
-        raw, llm, predictions, answer_texts, config, output_dir, images,
-        weights=weights, compare=compare,
-    )
-    plots.plot_prediction_disagreements(
-        raw, llm, predictions, answer_texts, config, output_dir, images,
-        weights=weights, compare=compare,
-    )
+    weighted_run = stem.endswith('_weighted') and not compare
     plots.plot_vit_ground_truth_mismatches(
         raw, llm, ground_truth, ground_truth_texts, predictions, answer_texts,
         config, output_dir, images, weights=weights, compare=compare,
+        weighted_run=weighted_run, max_examples=None,
     )
 
 

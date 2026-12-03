@@ -7,7 +7,7 @@ its computed results against the bundled full-precision references.
 
 ## Contents
 
-- `VISION_TABLE1.md`: ViT/Food-101/CIFAR-10 vision Table 1 (extract, score, collate, plots).
+- `VISION_TABLE1.md`: ViT/Food-101/CIFAR-10 vision Table 1 (extract, score, collate, plots). `vision.py plot` writes every mismatch where both the ViT head and the ground truth are the two classes of the pair, and does not write agreement or disagreement figures.
 - `table1/`: Table 1.
 - `table2/`: Table 2 and the SelfCheckGPT/Semantic Entropy GPU implementations.
 - `table3_table4/`: Tables 3 and 4.
