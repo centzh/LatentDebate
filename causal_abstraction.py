@@ -17,7 +17,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / 'table1'))
 
 from extract_vit_probabilities import load_config
-from propagate import propagate, propagate_at_location
+from propagate import propagate
 from run_table1 import load_input, load_vision_image_dataset, read_json
 
 def parse_args():
@@ -42,31 +42,41 @@ def load_vit(model_pretrained: str, model_device_map: str):
     return processor, model, device
 
 
-def hidden_states_for_images(processor, model, device, image_a, image_b):
-    """Encoder states for both images. Shape is (layers, tokens, hidden)."""
-    inputs = processor(images=[image_a, image_b], return_tensors='pt')
+def hidden_states_for_image(processor, model, device, image) -> torch.Tensor:
+    """Encoder states for one image. Shape is (layers, tokens, hidden)."""
+    inputs = processor(images=image, return_tensors='pt')
     inputs = {key: value.to(device) for key, value in inputs.items()}
     with torch.inference_mode():
         outputs = model(**inputs, output_hidden_states=True)
     # (num_layers, batch, num_tokens, hidden_size). Index 0 is the embedding output.
     all_hidden_states = torch.stack(outputs.hidden_states)
-    return all_hidden_states[1:, 0], all_hidden_states[1:, 1]
+    return all_hidden_states[1:, 0]
 
 
-def logits_from_layer(model, hidden_states: torch.Tensor, layer: int) -> torch.Tensor:
-    """Finish the ViT from the output of one encoder layer. Shape is (1, classes)."""
-    h = hidden_states[layer].unsqueeze(0)
+def logits_for_layer(model, state_a, state_b, layer: int, chunk: int = 32) -> torch.Tensor:
+    """Class logits after swapping each token at one layer. Shape is (tokens, classes)."""
+    n_tokens = state_a.shape[0]
+    logits = []
     with torch.inference_mode():
-        for block in model.vit.layers[layer + 1:]:
-            h = block(h)
-        h = model.vit.layernorm(h)
-        return model.classifier(h[:, 0])
+        for start in range(0, n_tokens, chunk):
+            idx = torch.arange(start, min(start + chunk, n_tokens), device=state_a.device)
+            batch = state_a.unsqueeze(0).expand(idx.numel(), -1, -1).clone()
+            rows = torch.arange(idx.numel(), device=state_a.device)
+            batch[rows, idx] = state_b[idx]
+            for block in model.vit.layers[layer + 1:]:
+                batch = block(batch)
+            batch = model.vit.layernorm(batch)
+            logits.append(model.classifier(batch[:, 0]))
+    return torch.cat(logits, dim=0)
 
 
-def _sign_from_cls(matrix: np.ndarray) -> np.ndarray:
-    """Map CLS strength at the last layer to +1 / -1 / 0."""
-    cls = matrix[0, -1]
-    return np.select([cls >= 0, cls < 0], [1, -1], default=0).astype(np.int8)
+def hypothesis_signs_for_layer(base: np.ndarray, source: np.ndarray, layer: int) -> np.ndarray:
+    """CLS signs after swapping each token at one layer. Shape is (tokens,)."""
+    n_tokens = base.shape[0]
+    edited = np.repeat(base[None], n_tokens, axis=0)
+    edited[np.arange(n_tokens), np.arange(n_tokens), layer] = source[:, layer]
+    propagated = propagate(edited, linear=True)
+    return np.where(propagated[:, 0, -1] >= 0, 1, -1)
 
 def main() -> None:
     args = parse_args()
@@ -80,7 +90,7 @@ def main() -> None:
     )
     processor, vit, device = load_vit(
         extract_config['model']['pretrained'],
-        extract_config['model']['device_map'],
+        'mps',
     )
     positive_index = vit.config.label2id[config['positive_class']]
     negative_index = vit.config.label2id[config['negative_class']]
@@ -94,43 +104,38 @@ def main() -> None:
                 path,
                 config,
             )
-            strengths = propagate(raw, linear=True)
             images = load_vision_image_dataset(config)
+            hidden_cache: dict[int, torch.Tensor] = {}
+
+            def cached_hidden_states(index: int) -> torch.Tensor:
+                if index not in hidden_cache:
+                    record = images[index]
+                    image = record.get('img') or record.get('image')
+                    hidden_cache[index] = hidden_states_for_image(processor, vit, device, image)
+                return hidden_cache[index]
 
             pairs = list(combinations(range(len(answers)), 2))
             pairs = random.sample(pairs, num_pairs)
 
             for pair in tqdm(pairs, desc="Causal abstraction"):
                 p1, p2 = pair
-                # a = strengths[p1].copy()
-                # b = strengths[p2].copy()
-                a = raw[p1].copy()
-                b = raw[p2].copy()
-                record_a = images[p1]
-                record_b = images[p2]
-                image_a = record_a.get('img') or record_a.get('image')
-                image_b = record_b.get('img') or record_b.get('image')
-                hidden_states_a, hidden_states_b = hidden_states_for_images(
-                    processor, vit, device, image_a, image_b,
-                )
-                agreements = np.zeros((a.shape[0], a.shape[1]))
-                for token in range(a.shape[0]):
-                    for layer in range(a.shape[1]):
+                base = raw[p1]
+                source = raw[p2]
+                hidden_states_a = cached_hidden_states(p1)
+                hidden_states_b = cached_hidden_states(p2)
+                agreements = np.zeros((base.shape[0], base.shape[1]))
+                for layer in range(base.shape[1]):
+                    hypothesis_pred = hypothesis_signs_for_layer(base, source, layer)
+                    logits = logits_for_layer(
+                        vit, hidden_states_a[layer], hidden_states_b[layer], layer,
+                    )
+                    model_pred = torch.where(
+                        logits[:, int(positive_index)] >= logits[:, int(negative_index)],
+                        1,
+                        -1,
+                    ).cpu().numpy()
+                    agreements[:, layer] = hypothesis_pred == model_pred
 
-                        # Intervene on hypothesis
-                        a[token, layer] = b[token, layer]
-                        # a = propagate_at_location(a, token, layer, linear=True)
-                        a = propagate(a[None], linear=True)[0]
-                        hypothesis_pred = _sign_from_cls(a).item()
-
-                        # Intervene on model. States are (layers, tokens, hidden).
-                        state = hidden_states_a.clone()
-                        state[layer, token] = hidden_states_b[layer, token]
-                        logits = logits_from_layer(vit, state, layer)
-
-                        model_pred = 1 if logits[0, int(positive_index)] >= logits[0, int(negative_index)] else -1
-                        agreements[token, layer] = hypothesis_pred == model_pred
-                
                 count += agreements.mean()
                 
             print(f"Model {model_name} / Dataset {dataset} / File {file}: {count / num_pairs}")
