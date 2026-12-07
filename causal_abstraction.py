@@ -50,10 +50,12 @@ def hidden_states_for_image(processor, model, device, image) -> torch.Tensor:
         outputs = model(**inputs, output_hidden_states=True)
     # (num_layers, batch, num_tokens, hidden_size). Index 0 is the embedding output.
     all_hidden_states = torch.stack(outputs.hidden_states)
+    # All hidden states (num_layers, batch, num_tokens, hidden_size).
+    # Get all hidden states except the embedding output (first layer)
     return all_hidden_states[1:, 0]
 
 
-def logits_for_layer(model, state_a, state_b, layer: int, chunk: int = 32) -> torch.Tensor:
+def get_model_interchange_pred(model, state_a, state_b, layer: int, chunk: int = 32) -> torch.Tensor:
     """Class logits after swapping each token at one layer. Shape is (tokens, classes)."""
     n_tokens = state_a.shape[0]
     logits = []
@@ -70,12 +72,43 @@ def logits_for_layer(model, state_a, state_b, layer: int, chunk: int = 32) -> to
     return torch.cat(logits, dim=0)
 
 
-def hypothesis_signs_for_layer(base: np.ndarray, source: np.ndarray, layer: int) -> np.ndarray:
-    """CLS signs after swapping each token at one layer. Shape is (tokens,)."""
-    n_tokens = base.shape[0]
-    edited = np.repeat(base[None], n_tokens, axis=0)
-    edited[np.arange(n_tokens), np.arange(n_tokens), layer] = source[:, layer]
-    propagated = propagate(edited, linear=True)
+def get_hypothesis_interchange_pred(
+    base: np.ndarray,
+    source: np.ndarray,
+    layer: int,
+    strategy: str = 'linear',
+) -> np.ndarray:
+    """Perform token interchange intervention between the hypothesis and source intermediate outputs for entire specified layer
+    and return the prediction of the model for the given strategy."""
+    num_tokens = base.shape[0]
+    # Insert new axis of length 1 with None at the front
+
+    # base[None] has shape (1, num_tokens, num_layers)
+    # Edited has shape (num_tokens, num_tokens, num_layers)
+    edited = np.repeat(base[None], num_tokens, axis=0)
+
+    # Perform the token interchange intervention for the given layer
+    # For instance, if we're changing token (120, 6), then 
+    # we should replace edited[120, 120, 6] with source[120, 6]
+    edited[np.arange(num_tokens), np.arange(num_tokens), layer] = source[:, layer]
+
+    # Propagate takes (num_records, num_tokens, num_layers). Each record is one token interchange.
+    if strategy == 'linear':
+        propagated = propagate(edited, linear=True)
+    elif strategy == 'quadratic':
+        propagated = propagate(edited, quadratic=True)
+    elif strategy == 'cls_only':
+        propagated = propagate(edited, cls_only=True)
+    elif strategy == 'cls_patch_only':
+        propagated = propagate(edited, cls_patch_only=True)
+    elif strategy == 'cls_attention':
+        propagated = propagate(edited, cls_attention=True)
+    elif strategy == 'full_attention':
+        propagated = propagate(edited, full_attention=True)
+    else:
+        raise ValueError(f"Invalid strategy: {strategy}")
+
+    # Retrieve the prediction by looking at the CLS token of the last layer
     return np.where(propagated[:, 0, -1] >= 0, 1, -1)
 
 def main() -> None:
@@ -121,13 +154,22 @@ def main() -> None:
                 p1, p2 = pair
                 base = raw[p1]
                 source = raw[p2]
-                hidden_states_a = cached_hidden_states(p1)
-                hidden_states_b = cached_hidden_states(p2)
-                agreements = np.zeros((base.shape[0], base.shape[1]))
-                for layer in range(base.shape[1]):
-                    hypothesis_pred = hypothesis_signs_for_layer(base, source, layer)
-                    logits = logits_for_layer(
-                        vit, hidden_states_a[layer], hidden_states_b[layer], layer,
+                num_tokens = base.shape[0]
+                num_layers = base.shape[1]
+                # Get hidden states for the two images
+                hidden_states_p1 = cached_hidden_states(p1)
+                hidden_states_p2 = cached_hidden_states(p2)
+
+                # Initialize agreements matrix to store interchange agreements
+                agreements = np.zeros((num_tokens, num_layers))
+
+                for layer in range(num_layers):
+                    # Get hypothesis prediction after interchange intervention
+                    hypothesis_pred = get_hypothesis_interchange_pred(base, source, layer)
+
+                    # Get model prediction after interchange intervention
+                    logits = get_model_interchange_pred(
+                        vit, hidden_states_p1[layer], hidden_states_p2[layer], layer,
                     )
                     model_pred = torch.where(
                         logits[:, int(positive_index)] >= logits[:, int(negative_index)],
