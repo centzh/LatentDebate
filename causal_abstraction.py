@@ -185,8 +185,8 @@ def main() -> None:
                 num_tokens = base_strengths.shape[0]
                 num_layers = base_strengths.shape[1]
                 # Get hidden states for the two images
-                hidden_states_p1 = cached_hidden_states(p1)
-                hidden_states_p2 = cached_hidden_states(p2)
+                base_hidden_states = cached_hidden_states(base_idx)
+                source_hidden_states = cached_hidden_states(source_idx)
 
                 # Initialize agreements matrix to store interchange agreements
                 agreements = np.zeros((num_tokens, num_layers))
