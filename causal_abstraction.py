@@ -20,6 +20,8 @@ from extract_vit_probabilities import load_config
 from propagate import propagate
 from run_table1 import load_input, load_vision_image_dataset, read_json
 
+random.seed(42)
+
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--data-dir', type=Path, default=ROOT / 'data')
