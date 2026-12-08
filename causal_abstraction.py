@@ -57,20 +57,46 @@ def hidden_states_for_image(processor, model, device, image) -> torch.Tensor:
     return all_hidden_states[1:, 0]
 
 
-def get_model_interchange_pred(model, state_a, state_b, layer: int, chunk: int = 32) -> torch.Tensor:
+def get_model_interchange_pred(model, base_hidden_states, source_hidden_states, layer: int, chunk: int = 32) -> torch.Tensor:
     """Class logits after swapping each token at one layer. Shape is (tokens, classes)."""
-    n_tokens = state_a.shape[0]
+    n_tokens = base_hidden_states.shape[0]
     logits = []
     with torch.inference_mode():
-        for start in range(0, n_tokens, chunk):
-            idx = torch.arange(start, min(start + chunk, n_tokens), device=state_a.device)
-            batch = state_a.unsqueeze(0).expand(idx.numel(), -1, -1).clone()
-            rows = torch.arange(idx.numel(), device=state_a.device)
-            batch[rows, idx] = state_b[idx]
+        # Iterate over the tokens in chunks to avoid memory issues
+        for chunk_start in range(0, n_tokens, chunk):
+            # Get the indices of the tokens to be interchanged
+            chunk_stop = min(chunk_start + chunk, n_tokens) 
+            chunk_indices = torch.arange(chunk_start, chunk_stop, device=base_hidden_states.device)
+
+            num_tokens_in_chunk = chunk_indices.numel()
+            # base has shape (num_tokens, num_layers, hidden_size)
+            # base.unsqueeze(0) has shape (1, num_tokens, num_layers, hidden_size)
+            # expand base to have shape (num_tokens_in_chunk, num_tokens, num_layers, hidden_size)
+            # The (-1, -1) means keep those dimensions unchanged. Take clone because expand returns a view.
+            # batch has shape (num_tokens_in_chunk, num_tokens, hidden_size)
+
+            # batch contains the hidden states of the current chunk of tokens (for base input)
+            batch = base_hidden_states.unsqueeze(0).expand(num_tokens_in_chunk, -1, -1).clone()
+
+            # rows has shape (num_tokens_in_chunk,)
+            rows = torch.arange(num_tokens_in_chunk, device=base_hidden_states.device)
+            
+            # Perform the token interchange intervention for the given layer
+            batch[rows, chunk_indices] = source_hidden_states[chunk_indices]
+
             for block in model.vit.layers[layer + 1:]:
                 batch = block(batch)
+
+            # batch has shape (num_tokens_in_chunk, num_tokens, hidden_size)
+            # at this point, the batch represents the hidden states of the final layer after layernorm
             batch = model.vit.layernorm(batch)
-            logits.append(model.classifier(batch[:, 0]))
+
+            # Get the prediction by looking at the CLS token for the final layer 
+            # Because we have already processed the batch through all layers of the ViT model, we don't need to specify the final layer
+            batch_pred_logits = model.classifier(batch[:, 0])
+
+            logits.append(batch_pred_logits)
+
     return torch.cat(logits, dim=0)
 
 
@@ -153,11 +179,11 @@ def main() -> None:
             pairs = random.sample(pairs, num_pairs)
 
             for pair in tqdm(pairs, desc="Causal abstraction"):
-                p1, p2 = pair
-                base = raw[p1]
-                source = raw[p2]
-                num_tokens = base.shape[0]
-                num_layers = base.shape[1]
+                base_idx, source_idx = pair
+                base_strengths = raw[base_idx]
+                source_strengths = raw[source_idx]
+                num_tokens = base_strengths.shape[0]
+                num_layers = base_strengths.shape[1]
                 # Get hidden states for the two images
                 hidden_states_p1 = cached_hidden_states(p1)
                 hidden_states_p2 = cached_hidden_states(p2)
@@ -167,11 +193,11 @@ def main() -> None:
 
                 for layer in range(num_layers):
                     # Get hypothesis prediction after interchange intervention
-                    hypothesis_pred = get_hypothesis_interchange_pred(base, source, layer)
+                    hypothesis_pred = get_hypothesis_interchange_pred(base_strengths, source_strengths, layer)
 
                     # Get model prediction after interchange intervention
                     logits = get_model_interchange_pred(
-                        vit, hidden_states_p1[layer], hidden_states_p2[layer], layer,
+                        vit, base_hidden_states[layer], source_hidden_states[layer], layer,
                     )
                     model_pred = torch.where(
                         logits[:, int(positive_index)] >= logits[:, int(negative_index)],
