@@ -43,8 +43,9 @@ def dataset_label_feature(config: dict):
         return _LABEL_FEATURE_CACHE[cache_key]
     from datasets import load_dataset
 
-    full_dataset = load_dataset(hub_id, split=split)
-    _LABEL_FEATURE_CACHE[cache_key] = full_dataset.features['label']
+    # streaming=True reads the feature schema without writing an Arrow copy of the split.
+    streamed = load_dataset(hub_id, split=split, streaming=True)
+    _LABEL_FEATURE_CACHE[cache_key] = streamed.features['label']
     return _LABEL_FEATURE_CACHE[cache_key]
 
 
@@ -61,7 +62,12 @@ def ground_truth_name_from_record(record: dict, config: dict) -> str | None:
 
 
 def load_vision_image_dataset(config: dict):
-    """HF rows aligned with JSONL line index (same filter order as extract_vit_probabilities)."""
+    """HF rows aligned with JSONL line index (same filter order as extract_vit_probabilities).
+
+    Streams the requested split and keeps only the included classes in memory.
+    A full ``load_dataset`` also materializes the other splits as Arrow, which
+    overflows the disk quota on Food101.
+    """
     from datasets import load_dataset
 
     vd = config.get('vision_dataset', {})
@@ -75,15 +81,13 @@ def load_vision_image_dataset(config: dict):
     if cache_key in _VISION_DATASET_CACHE:
         return _VISION_DATASET_CACHE[cache_key]
 
-    full_dataset = load_dataset(hub_id, split=split)
-    allowed = {
-        full_dataset.features['label'].str2int(name) for name in include_classes
-    }
-    labels = np.asarray(full_dataset['label'])
-    indices = np.nonzero(np.isin(labels, list(allowed)))[0]
-    dataset = full_dataset.select(indices)
-    _VISION_DATASET_CACHE[cache_key] = dataset
-    return dataset
+    streamed = load_dataset(hub_id, split=split, streaming=True)
+    allowed = {streamed.features['label'].str2int(name) for name in include_classes}
+    print(f'Streaming {hub_id} {split}; keeping {", ".join(include_classes)}', flush=True)
+    rows = [row for row in streamed if row['label'] in allowed]
+    _VISION_DATASET_CACHE[cache_key] = rows
+    print(f'Kept {len(rows)} images', flush=True)
+    return rows
 
 def read_json(path):
     return json.loads(path.read_text(encoding='utf-8'))

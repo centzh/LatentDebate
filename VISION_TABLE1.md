@@ -62,6 +62,36 @@ uv run vision.py plot food101 --compare
 
 Compared figures go in `vit_results/<dataset>/<pair>_compared/`.
 
+## Causal abstraction
+
+`causal_abstraction.py` samples image pairs from an existing JSONL and reports how often a propagation strategy agrees with the ViT after a token interchange. `--strategy` is one of `linear`, `quadratic`, `cls_only`, `cls_patch_only`, `cls_attention`, `full_attention`. Omit it to run every strategy. `full_attention` runs only when the JSONL contains attention weights.
+
+One strategy, one class pair:
+
+```bash
+uv run causal_abstraction.py food101 cheesecake_chocolate_cake --strategy linear
+```
+
+Every strategy, one class pair:
+
+```bash
+uv run causal_abstraction.py food101 cheesecake_chocolate_cake
+```
+
+One strategy, every class pair:
+
+```bash
+uv run causal_abstraction.py food101 --strategy linear
+```
+
+Every strategy, every class pair:
+
+```bash
+uv run causal_abstraction.py food101
+```
+
+`--weighted` selects the `*_weighted` configs, same as `vision.py`. Each result is written to `causal_results/<dataset>/<pair>/<strategy>.json`. The default sample is 50 image pairs with seed 42.
+
 ## Files
 
 | Step | Path |
@@ -71,3 +101,4 @@ Compared figures go in `vit_results/<dataset>/<pair>_compared/`.
 | Table 1 config | `table1/vit/<dataset>/<pair>.json` |
 | One pair | `vit_results/<dataset>/<pair>/` |
 | Both halves | `vit_results/<dataset>/table1.csv`, `table1_average.csv` |
+| Causal abstraction | `causal_results/<dataset>/<pair>/<strategy>.json` |

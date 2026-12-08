@@ -1,46 +1,180 @@
-"""Load Table 1 ViT strengths with run_table1.load_input."""
+"""Interchange agreement between a propagation strategy and the ViT.
+
+Omit the class pair to run every pair in the dataset. Omit --strategy to run
+every strategy. full_attention is included only when the JSONL has attention
+weights (a --weighted extract).
+
+One strategy, one pair:
+
+    uv run causal_abstraction.py food101 cheesecake_chocolate_cake --strategy linear
+
+Every strategy, one pair:
+
+    uv run causal_abstraction.py food101 cheesecake_chocolate_cake
+
+One strategy, every pair:
+
+    uv run causal_abstraction.py food101 --strategy linear
+
+Every strategy, every pair:
+
+    uv run causal_abstraction.py food101
+
+Add --weighted to use the *_weighted configs. Results are written under
+causal_results/<dataset>/<pair>/<strategy>.json.
+"""
 from __future__ import annotations
 
 import argparse
+import json
+import os
+import random
 import sys
+from contextlib import nullcontext
 from itertools import combinations
 from pathlib import Path
-import random
+
+# Home is over quota on the cluster. Point caches at the volume before datasets is imported.
+_VOLUME = Path('/vol/gpudata/vz626-latentdebate')
+if _VOLUME.is_dir():
+    _cache = _VOLUME / '.cache' / 'huggingface'
+    os.environ.setdefault('HF_HOME', str(_cache))
+    os.environ.setdefault('HF_DATASETS_CACHE', str(_cache / 'datasets'))
+    os.environ.setdefault('HUGGINGFACE_HUB_CACHE', str(_cache / 'hub'))
+    os.environ.setdefault('HF_HUB_DISABLE_XET', '1')
+    os.environ.setdefault('TMPDIR', str(_VOLUME / 'tmp'))
+    Path(os.environ['TMPDIR']).mkdir(parents=True, exist_ok=True)
 
 import numpy as np
 import torch
-from transformers import AutoImageProcessor, AutoModelForImageClassification
 from tqdm import tqdm
+from transformers import AutoImageProcessor, AutoModelForImageClassification
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / 'table1'))
 
 from extract_vit_probabilities import load_config
-from propagate import propagate
 from run_table1 import load_input, load_vision_image_dataset, read_json
 
-random.seed(42)
+STRATEGIES = (
+    'linear',
+    'quadratic',
+    'cls_only',
+    'cls_patch_only',
+    'cls_attention',
+    'full_attention',
+)
+
 
 def parse_args():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--data-dir', type=Path, default=ROOT / 'data')
-    parser.add_argument('--data-subdir', type=str, default='vit/food101')
-    parser.add_argument(
-        '--config-file',
-        type=str,
-        default='table1/vit/food101/cheesecake_chocolate_cake.json',
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    return parser.parse_args()
+    parser.add_argument('dataset', help='e.g. food101 or cifar10')
+    parser.add_argument(
+        'pair',
+        nargs='?',
+        help='class pair, e.g. cheesecake_chocolate_cake (omit to run every pair)',
+    )
+    parser.add_argument(
+        '--strategy',
+        choices=STRATEGIES,
+        help='propagation strategy (omit to run every strategy)',
+    )
+    parser.add_argument(
+        '--weighted',
+        action='store_true',
+        help='use the *_weighted config (attention-weighted strengths)',
+    )
+    parser.add_argument('--data-dir', type=Path, default=ROOT / 'data')
+    parser.add_argument(
+        '--device',
+        choices=('auto', 'cuda', 'mps', 'cpu'),
+        default='auto',
+        help='auto uses CUDA, then MPS, then CPU',
+    )
+    parser.add_argument('--num-pairs', type=int, default=50, help='image pairs to sample')
+    parser.add_argument('--seed', type=int, default=42)
+    parser.add_argument('--output-dir', type=Path, default=ROOT / 'causal_results')
+    args = parser.parse_args()
+    if args.num_pairs < 1:
+        parser.error('--num-pairs must be at least 1')
+    return args
+
+
+def resolve_device(requested: str) -> str:
+    if requested != 'auto':
+        return requested
+    if torch.cuda.is_available():
+        return 'cuda'
+    mps = getattr(torch.backends, 'mps', None)
+    if mps is not None and mps.is_available():
+        return 'mps'
+    return 'cpu'
+
+
+def stem_for(pair: str, weighted: bool) -> str:
+    base = pair.removesuffix('_weighted')
+    if weighted or pair.endswith('_weighted'):
+        return f'{base}_weighted'
+    return base
+
+
+def pairs_for(dataset: str, weighted: bool) -> list[str]:
+    config_dir = ROOT / 'config' / 'vit' / dataset
+    if not config_dir.is_dir():
+        raise SystemExit(f'No configs in {config_dir}')
+    if weighted:
+        found = sorted(path.stem.removesuffix('_weighted') for path in config_dir.glob('*_weighted.yaml'))
+    else:
+        found = sorted(
+            path.stem
+            for path in config_dir.glob('*.yaml')
+            if not path.stem.endswith('_weighted')
+        )
+    if not found:
+        label = 'weighted ' if weighted else ''
+        raise SystemExit(f'No {label}configs in {config_dir}')
+    return found
+
+
+def selected_stems(dataset: str, pair: str | None, weighted: bool) -> list[str]:
+    if pair:
+        return [stem_for(pair, weighted)]
+    return [stem_for(name, weighted) for name in pairs_for(dataset, weighted)]
+
+
+def strategies_for(requested: str | None, attention_available: bool, source: str) -> list[str]:
+    if requested == 'full_attention' and not attention_available:
+        raise SystemExit(
+            f'{source} has no attention weights. full_attention needs a --weighted extract.'
+        )
+    if requested:
+        return [requested]
+    names = [name for name in STRATEGIES if name != 'full_attention' or attention_available]
+    if not attention_available:
+        print(f'Skipping full_attention for {source}: no attention weights.')
+    return names
+
 
 def load_vit(model_pretrained: str, model_device_map: str):
     processor = AutoImageProcessor.from_pretrained(model_pretrained)
+    # Eager attention writes a (batch, heads, tokens, tokens) score matrix in
+    # fp32. On a GPU that matrix is larger than the CPU's 32-token chunks, so
+    # the GPU run was the slower one. SDPA does not materialize it.
     model = AutoModelForImageClassification.from_pretrained(
         model_pretrained,
-        device_map=model_device_map,
+        attn_implementation='sdpa',
     )
+    model.to(model_device_map)
     model.eval()
     device = next(model.parameters()).device
+    if device.type == 'cuda':
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+    print(f'ViT is on {device} with {model.config._attn_implementation} attention', flush=True)
     return processor, model, device
 
 
@@ -52,163 +186,289 @@ def hidden_states_for_image(processor, model, device, image) -> torch.Tensor:
         outputs = model(**inputs, output_hidden_states=True)
     # (num_layers, batch, num_tokens, hidden_size). Index 0 is the embedding output.
     all_hidden_states = torch.stack(outputs.hidden_states)
-    # All hidden states (num_layers, batch, num_tokens, hidden_size).
-    # Get all hidden states except the embedding output (first layer)
     return all_hidden_states[1:, 0]
 
 
-def get_model_interchange_pred(model, base_hidden_states, source_hidden_states, layer: int, chunk: int = 32) -> torch.Tensor:
+def get_model_interchange_pred(model, base_hidden_states, source_hidden_states, layer: int, chunk: int | None = None) -> torch.Tensor:
     """Class logits after swapping each token at one layer. Shape is (tokens, classes)."""
     n_tokens = base_hidden_states.shape[0]
+    # One forward for every token on GPU. CPU stays in small chunks so the
+    # (chunk, tokens, hidden) activation fits in memory.
+    if chunk is None:
+        chunk = n_tokens if base_hidden_states.is_cuda else 32
     logits = []
     with torch.inference_mode():
-        # Iterate over the tokens in chunks to avoid memory issues
         for chunk_start in range(0, n_tokens, chunk):
-            # Get the indices of the tokens to be interchanged
-            chunk_stop = min(chunk_start + chunk, n_tokens) 
+            chunk_stop = min(chunk_start + chunk, n_tokens)
             chunk_indices = torch.arange(chunk_start, chunk_stop, device=base_hidden_states.device)
-
             num_tokens_in_chunk = chunk_indices.numel()
-            # base has shape (num_tokens, num_layers, hidden_size)
-            # base.unsqueeze(0) has shape (1, num_tokens, num_layers, hidden_size)
-            # expand base to have shape (num_tokens_in_chunk, num_tokens, num_layers, hidden_size)
-            # The (-1, -1) means keep those dimensions unchanged. Take clone because expand returns a view.
-            # batch has shape (num_tokens_in_chunk, num_tokens, hidden_size)
-
-            # batch contains the hidden states of the current chunk of tokens (for base input)
+            # batch is (num_tokens_in_chunk, num_tokens, hidden): one row per swapped token.
             batch = base_hidden_states.unsqueeze(0).expand(num_tokens_in_chunk, -1, -1).clone()
-
-            # rows has shape (num_tokens_in_chunk,)
             rows = torch.arange(num_tokens_in_chunk, device=base_hidden_states.device)
-            
-            # Perform the token interchange intervention for the given layer
             batch[rows, chunk_indices] = source_hidden_states[chunk_indices]
 
             for block in model.vit.layers[layer + 1:]:
                 batch = block(batch)
-
-            # batch has shape (num_tokens_in_chunk, num_tokens, hidden_size)
-            # at this point, the batch represents the hidden states of the final layer after layernorm
             batch = model.vit.layernorm(batch)
-
-            # Get the prediction by looking at the CLS token for the final layer 
-            # Because we have already processed the batch through all layers of the ViT model, we don't need to specify the final layer
-            batch_pred_logits = model.classifier(batch[:, 0])
-
-            logits.append(batch_pred_logits)
+            logits.append(model.classifier(batch[:, 0]))
 
     return torch.cat(logits, dim=0)
 
 
-def get_hypothesis_interchange_pred(
+def model_interchange_signs(model, base_hidden_states, source_hidden_states, positive_index: int, negative_index: int) -> np.ndarray:
+    """ViT class sign after each token interchange. Shape is (tokens, layers)."""
+    autocast = (
+        torch.autocast(device_type='cuda', dtype=torch.bfloat16)
+        if base_hidden_states.is_cuda
+        else nullcontext()
+    )
+    signs = []
+    with torch.inference_mode(), autocast:
+        for layer in range(base_hidden_states.shape[0]):
+            logits = get_model_interchange_pred(
+                model, base_hidden_states[layer], source_hidden_states[layer], layer,
+            )
+            signs.append(logits[:, int(positive_index)] >= logits[:, int(negative_index)])
+    stacked = torch.stack(signs, dim=1)
+    return torch.where(stacked, 1, -1).to(dtype=torch.int8).cpu().numpy()
+
+
+def _combine(energy: np.ndarray, initial: np.ndarray) -> np.ndarray:
+    agg = np.tanh(energy)
+    return agg + (1.0 - np.tanh(np.abs(energy))) * initial
+
+
+def _attention_scores_shared(weight: np.ndarray) -> np.ndarray:
+    """(layers, query, key) logits -> (query, key, layers) scores, matching propagate."""
+    logits = np.transpose(weight, (1, 2, 0))
+    centered = logits - logits.mean(axis=(0, 1), keepdims=True)
+    scaled = np.clip(centered / 0.5, -60.0, 60.0)
+    return 1.0 / (1.0 + np.exp(-scaled))
+
+
+def _propagate_fast(initial: np.ndarray, strategy: str, weight: np.ndarray | None) -> np.ndarray:
+    """Same recurrence as propagate.propagate, without a Python loop per record."""
+    records, n_tokens, n_layers = initial.shape
+    final = np.empty_like(initial)
+    scores = None
+    if weight is not None and strategy in ('cls_attention', 'full_attention'):
+        scores = _attention_scores_shared(weight)
+    if strategy == 'full_attention' and scores is None:
+        raise ValueError('full_attention requires attention_weights')
+
+    if strategy == 'cls_only':
+        final[:] = initial
+        for layer in range(1, n_layers):
+            final[:, 0, layer] = _combine(final[:, 0, layer - 1], initial[:, 0, layer])
+        return final
+
+    if strategy == 'cls_patch_only':
+        for layer in range(n_layers):
+            final[:, 1:, layer] = initial[:, 1:, layer]
+            energy = final[:, 1:, layer].sum(axis=1)
+            if layer > 0:
+                energy = energy + final[:, 0, layer - 1]
+            final[:, 0, layer] = _combine(energy, initial[:, 0, layer])
+        return final
+
+    if strategy == 'cls_attention':
+        final[:, 1:, :] = initial[:, 1:, :]
+        final[:, 0, 0] = initial[:, 0, 0]
+        for layer in range(1, n_layers):
+            prev = final[:, :, layer - 1]
+            if scores is None:
+                energy = prev.mean(axis=1)
+            else:
+                query = scores[0, :, layer]
+                denom = query.sum()
+                if abs(denom) < 1e-12:
+                    denom = 1e-12
+                energy = (prev * query).sum(axis=1) / denom
+            final[:, 0, layer] = _combine(energy, initial[:, 0, layer])
+        return final
+
+    if strategy == 'full_attention':
+        final[:, :, 0] = initial[:, :, 0]
+        for layer in range(1, n_layers):
+            query_key = scores[:, :, layer]
+            denom = query_key.sum(axis=1)
+            denom = np.where(np.abs(denom) < 1e-12, 1e-12, denom)
+            energy = (final[:, :, layer - 1] @ query_key.T) / denom
+            final[:, :, layer] = _combine(energy, initial[:, :, layer])
+        return final
+
+    if strategy == 'linear':
+        for layer in range(n_layers):
+            final[:, n_tokens - 1, layer] = initial[:, n_tokens - 1, layer]
+            for token in range(n_tokens - 2, 0, -1):
+                final[:, token, layer] = _combine(final[:, token + 1, layer], initial[:, token, layer])
+            energy = np.zeros(records, dtype=initial.dtype)
+            if n_tokens > 1:
+                energy += final[:, 1, layer]
+            if layer > 0:
+                energy += final[:, 0, layer - 1]
+            final[:, 0, layer] = _combine(energy, initial[:, 0, layer])
+        return final
+
+    if strategy == 'quadratic':
+        for layer in range(n_layers):
+            final[:, n_tokens - 1, layer] = initial[:, n_tokens - 1, layer]
+            running = np.array(final[:, n_tokens - 1, layer], copy=True)
+            for token in range(n_tokens - 2, -1, -1):
+                final[:, token, layer] = _combine(running, initial[:, token, layer])
+                running += final[:, token, layer]
+        return final
+
+    raise ValueError(f'Invalid strategy: {strategy}')
+
+
+def hypothesis_signs(
     base: np.ndarray,
     source: np.ndarray,
-    layer: int,
-    strategy: str = 'linear',
+    strategy: str,
+    weight: np.ndarray | None,
 ) -> np.ndarray:
-    """Perform token interchange intervention between the hypothesis and source intermediate outputs for entire specified layer
-    and return the prediction of the model for the given strategy."""
-    num_tokens = base.shape[0]
-    # Insert new axis of length 1 with None at the front
+    """CLS sign for every token interchange at every layer. Shape is (tokens, layers)."""
+    n_tokens, n_layers = base.shape
+    # (intervention layer, record token, token, layer). Each record starts as the base image.
+    edited = np.empty((n_layers, n_tokens, n_tokens, n_layers), dtype=base.dtype)
+    edited[...] = base
+    tokens = np.arange(n_tokens)
+    layers = np.arange(n_layers)
+    edited[layers[:, None], tokens[None, :], tokens[None, :], layers[:, None]] = source.T
+    flat = np.ascontiguousarray(edited.reshape(n_layers * n_tokens, n_tokens, n_layers))
+    shared_weight = weight if strategy in ('cls_attention', 'full_attention') else None
+    final = _propagate_fast(flat, strategy, shared_weight)
+    cls = final[:, 0, -1].reshape(n_layers, n_tokens)
+    return np.where(cls.T >= 0, 1, -1).astype(np.int8)
 
-    # base[None] has shape (1, num_tokens, num_layers)
-    # Edited has shape (num_tokens, num_tokens, num_layers)
-    edited = np.repeat(base[None], num_tokens, axis=0)
 
-    # Perform the token interchange intervention for the given layer
-    # For instance, if we're changing token (120, 6), then 
-    # we should replace edited[120, 120, 6] with source[120, 6]
-    edited[np.arange(num_tokens), np.arange(num_tokens), layer] = source[:, layer]
+def write_result(path: Path, result: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(result, indent=2) + '\n', encoding='utf-8')
 
-    # Propagate takes (num_records, num_tokens, num_layers). Each record is one token interchange.
-    if strategy == 'linear':
-        propagated = propagate(edited, linear=True)
-    elif strategy == 'quadratic':
-        propagated = propagate(edited, quadratic=True)
-    elif strategy == 'cls_only':
-        propagated = propagate(edited, cls_only=True)
-    elif strategy == 'cls_patch_only':
-        propagated = propagate(edited, cls_patch_only=True)
-    elif strategy == 'cls_attention':
-        propagated = propagate(edited, cls_attention=True)
-    elif strategy == 'full_attention':
-        propagated = propagate(edited, full_attention=True)
-    else:
-        raise ValueError(f"Invalid strategy: {strategy}")
 
-    # Retrieve the prediction by looking at the CLS token of the last layer
-    return np.where(propagated[:, 0, -1] >= 0, 1, -1)
+def score_file(
+    *,
+    raw: np.ndarray,
+    weights,
+    images,
+    processor,
+    vit,
+    device,
+    positive_index: int,
+    negative_index: int,
+    strategies: list[str],
+    sampled: list[tuple[int, int]],
+    desc: str,
+) -> dict[str, float]:
+    hidden_cache: dict[int, torch.Tensor] = {}
+
+    def cached_hidden_states(index: int) -> torch.Tensor:
+        if index not in hidden_cache:
+            record = images[index]
+            image = record.get('img') or record.get('image')
+            hidden_cache[index] = hidden_states_for_image(processor, vit, device, image)
+        return hidden_cache[index]
+
+    totals = {strategy: 0.0 for strategy in strategies}
+    for base_idx, source_idx in tqdm(sampled, desc=desc):
+        base_strengths = raw[base_idx]
+        source_strengths = raw[source_idx]
+        base_hidden_states = cached_hidden_states(base_idx)
+        source_hidden_states = cached_hidden_states(source_idx)
+        weight = None if weights is None or weights[base_idx].ndim != 3 else weights[base_idx]
+        model_signs = model_interchange_signs(
+            vit, base_hidden_states, source_hidden_states, positive_index, negative_index,
+        )
+
+        for strategy in strategies:
+            hypothesis_signs_for_pair = hypothesis_signs(
+                base_strengths, source_strengths, strategy, weight,
+            )
+            totals[strategy] += float((hypothesis_signs_for_pair == model_signs).mean())
+
+    n = len(sampled)
+    return {strategy: totals[strategy] / n for strategy in strategies}
+
+
+def sample_pairs(n_records: int, num_pairs: int, seed: int) -> list[tuple[int, int]]:
+    pool = list(combinations(range(n_records), 2))
+    if num_pairs > len(pool):
+        raise SystemExit(f'--num-pairs {num_pairs} is larger than the {len(pool)} available image pairs')
+    return random.Random(seed).sample(pool, num_pairs)
+
+
+def run_stem(args, stem: str, device_map: str, models: dict) -> None:
+    config_path = ROOT / 'table1' / 'vit' / args.dataset / f'{stem}.json'
+    if not config_path.is_file():
+        raise SystemExit(f'Missing Table 1 config: {config_path}')
+    config = read_json(config_path)
+    extract_config = load_config(ROOT / 'config' / 'vit' / args.dataset / f'{stem}.yaml')
+    pretrained = extract_config['model']['pretrained']
+    if pretrained not in models:
+        print(f'Loading {pretrained} on {device_map}')
+        models[pretrained] = load_vit(pretrained, device_map)
+    processor, vit, device = models[pretrained]
+
+    # id2label keys are strings, so label2id values are often "16" rather than 16.
+    # PyTorch rejects a string index with "invalid data type 'str'".
+    positive_index = int(vit.config.label2id[config['positive_class']])
+    negative_index = int(vit.config.label2id[config['negative_class']])
+    data_dir = args.data_dir / 'vit' / args.dataset
+    images = load_vision_image_dataset(config)
+
+    for model_config in config['models']:
+        model_name = model_config['name']
+        for dataset_name, file_name in zip(config['datasets'], model_config['files']):
+            path = data_dir / file_name
+            if not path.is_file():
+                raise SystemExit(f'Missing strengths: {path}')
+            raw, answers, _answer_texts, _ground_truth, _ground_truth_texts, weights = load_input(path, config)
+            attention_available = weights is not None and weights.ndim == 4
+            strategies = strategies_for(args.strategy, attention_available, path.name)
+            sampled = sample_pairs(len(answers), args.num_pairs, args.seed)
+            label = f'{args.dataset}/{stem}'
+            if len(strategies) == 1:
+                label = f'{label}/{strategies[0]}'
+            scores = score_file(
+                raw=raw,
+                weights=weights,
+                images=images,
+                processor=processor,
+                vit=vit,
+                device=device,
+                positive_index=positive_index,
+                negative_index=negative_index,
+                strategies=strategies,
+                sampled=sampled,
+                desc=label,
+            )
+            for strategy, agreement in scores.items():
+                result = {
+                    'dataset': args.dataset,
+                    'pair': stem,
+                    'strategy': strategy,
+                    'model': model_name,
+                    'table_dataset': dataset_name['name'] if isinstance(dataset_name, dict) else dataset_name,
+                    'file': file_name,
+                    'num_pairs': len(sampled),
+                    'seed': args.seed,
+                    'agreement': agreement,
+                }
+                out = args.output_dir / args.dataset / stem / f'{strategy}.json'
+                write_result(out, result)
+                print(f'{args.dataset} / {stem} / {strategy}: {agreement:.4f} -> {out.relative_to(ROOT)}')
+
 
 def main() -> None:
     args = parse_args()
-    config_path = ROOT / args.config_file
-    config = read_json(config_path)
-    data_dir = args.data_dir / args.data_subdir
-    num_pairs = 50
+    stems = selected_stems(args.dataset, args.pair, args.weighted)
+    device_map = resolve_device(args.device)
+    models: dict = {}
+    for stem in stems:
+        run_stem(args, stem, device_map, models)
 
-    extract_config = load_config(
-        ROOT / 'config' / 'vit' / config_path.parent.name / f'{config_path.stem}.yaml'
-    )
-    processor, vit, device = load_vit(
-        extract_config['model']['pretrained'],
-        'mps',
-    )
-    positive_index = vit.config.label2id[config['positive_class']]
-    negative_index = vit.config.label2id[config['negative_class']]
-
-    count = 0
-    for model_config in config['models']:
-        model_name = model_config['name']
-        for dataset, file in zip(config['datasets'], model_config['files']):
-            path = data_dir / file
-            raw, answers, answer_texts, ground_truth, ground_truth_texts, weights = load_input(
-                path,
-                config,
-            )
-            images = load_vision_image_dataset(config)
-            hidden_cache: dict[int, torch.Tensor] = {}
-
-            def cached_hidden_states(index: int) -> torch.Tensor:
-                if index not in hidden_cache:
-                    record = images[index]
-                    image = record.get('img') or record.get('image')
-                    hidden_cache[index] = hidden_states_for_image(processor, vit, device, image)
-                return hidden_cache[index]
-
-            pairs = list(combinations(range(len(answers)), 2))
-            pairs = random.sample(pairs, num_pairs)
-
-            for pair in tqdm(pairs, desc="Causal abstraction"):
-                base_idx, source_idx = pair
-                base_strengths = raw[base_idx]
-                source_strengths = raw[source_idx]
-                num_tokens = base_strengths.shape[0]
-                num_layers = base_strengths.shape[1]
-                # Get hidden states for the two images
-                base_hidden_states = cached_hidden_states(base_idx)
-                source_hidden_states = cached_hidden_states(source_idx)
-
-                # Initialize agreements matrix to store interchange agreements
-                agreements = np.zeros((num_tokens, num_layers))
-
-                for layer in range(num_layers):
-                    # Get hypothesis prediction after interchange intervention
-                    hypothesis_pred = get_hypothesis_interchange_pred(base_strengths, source_strengths, layer)
-
-                    # Get model prediction after interchange intervention
-                    logits = get_model_interchange_pred(
-                        vit, base_hidden_states[layer], source_hidden_states[layer], layer,
-                    )
-                    model_pred = torch.where(
-                        logits[:, int(positive_index)] >= logits[:, int(negative_index)],
-                        1,
-                        -1,
-                    ).cpu().numpy()
-                    agreements[:, layer] = hypothesis_pred == model_pred
-
-                count += agreements.mean()
-                
-            print(f"Model {model_name} / Dataset {dataset} / File {file}: {count / num_pairs}")
 
 if __name__ == '__main__':
     main()

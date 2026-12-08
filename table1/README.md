@@ -14,3 +14,5 @@ averages and per-sample predictions are checked against the bundled references.
 
 Configuration is in `config.json` (release Table 1). Per-dataset vision protocols live under `cifar10/` and `food101/` (e.g. `food101/cheesecake_chocolate_cake.json`). Pass one with `--config-file`. Input hashes for the release are in `input_manifest.json`.
 
+Causal abstraction over those vision pairs is `causal_abstraction.py`, documented in `VISION_TABLE1.md`.
+

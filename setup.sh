@@ -23,6 +23,11 @@ export OMP_NUM_THREADS=4
 export MKL_NUM_THREADS=4
 export OPENBLAS_NUM_THREADS=4
 export NUMEXPR_NUM_THREADS=4
+# hf_xet and hf_transfer are Rust downloaders. Each starts a thread pool
+# sized to the whole machine, which hits the same EAGAIN failure.
+export HF_HUB_DISABLE_XET=1
+export HF_HUB_ENABLE_HF_TRANSFER=0
+export TOKENIZERS_PARALLELISM=false
 
 export XDG_CACHE_HOME="$ROOT/.cache"
 export XDG_DATA_HOME="$ROOT/.local/share"

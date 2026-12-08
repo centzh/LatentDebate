@@ -57,6 +57,17 @@ folder's `config.json`. Machine-readable target values are stored in
 `expected_results.json`, and paper-ready values are stored in the corresponding
 `.tex` files.
 
+## Causal abstraction
+
+`causal_abstraction.py` measures agreement between a propagation strategy and the ViT on sampled image pairs. Omit the class pair to run every pair in a dataset. Omit `--strategy` to run every strategy. The four combinations, and where the JSON results are written, are in `VISION_TABLE1.md`.
+
+```bash
+uv run causal_abstraction.py food101 cheesecake_chocolate_cake --strategy linear
+uv run causal_abstraction.py food101 cheesecake_chocolate_cake
+uv run causal_abstraction.py food101 --strategy linear
+uv run causal_abstraction.py food101
+```
+
 ## GPU code
 
 - SelfCheckGPT: `table2/gpu/selfcheckgpt/run_selfcheckgpt.py`
