@@ -1,8 +1,8 @@
 """Interchange agreement between a propagation strategy and the ViT.
 
 Omit the class pair to run every pair in the dataset. Omit --strategy to run
-every strategy. full_attention is included only when the JSONL has attention
-weights (a --weighted extract).
+every strategy. --strategy cls_attention and --strategy full_attention read
+the *_weighted JSONL files, which hold the attention weights.
 
 One strategy, one pair:
 
@@ -22,6 +22,12 @@ Every strategy, every pair:
 
 Add --weighted to use the *_weighted configs. Results are written under
 causal_results/<dataset>/<pair>/<strategy>.json.
+
+The cost is dominated by early layers: intervening at layer 0 reruns every
+later block, and the last layer reruns none. --layers 8:12 scores only layers
+8, 9, 10 and 11. --max-tokens 32 always keeps the CLS token and samples the
+rest, which cuts the ViT batch in proportion. Both change the agreement,
+because it is then averaged over that subset.
 """
 from __future__ import annotations
 
@@ -86,7 +92,7 @@ def parse_args():
     parser.add_argument(
         '--weighted',
         action='store_true',
-        help='use the *_weighted config (attention-weighted strengths)',
+        help='use the *_weighted JSONL files (cls_attention and full_attention do this on their own)',
     )
     parser.add_argument('--data-dir', type=Path, default=ROOT / 'data')
     parser.add_argument(
@@ -96,12 +102,51 @@ def parse_args():
         help='auto uses CUDA, then MPS, then CPU',
     )
     parser.add_argument('--num-pairs', type=int, default=50, help='image pairs to sample')
+    parser.add_argument(
+        '--layers',
+        help='layer slice to intervene on, e.g. 8:12 (default: every layer)',
+    )
+    parser.add_argument(
+        '--max-tokens',
+        type=int,
+        help='intervene on this many tokens, always including CLS (default: every token)',
+    )
     parser.add_argument('--seed', type=int, default=42)
     parser.add_argument('--output-dir', type=Path, default=ROOT / 'causal_results')
     args = parser.parse_args()
     if args.num_pairs < 1:
         parser.error('--num-pairs must be at least 1')
+    if args.max_tokens is not None and args.max_tokens < 1:
+        parser.error('--max-tokens must be at least 1')
     return args
+
+
+def parse_layer_slice(spec: str | None, n_layers: int) -> list[int]:
+    if not spec:
+        return list(range(n_layers))
+    if ':' in spec:
+        start_text, end_text = spec.split(':', 1)
+        start = int(start_text) if start_text else 0
+        end = int(end_text) if end_text else n_layers
+    else:
+        start = int(spec)
+        end = start + 1
+    if not 0 <= start < end <= n_layers:
+        raise SystemExit(f'--layers {spec} is outside 0:{n_layers}')
+    return list(range(start, end))
+
+
+def select_tokens(n_tokens: int, max_tokens: int | None, seed: int) -> np.ndarray:
+    if max_tokens is None or max_tokens >= n_tokens:
+        return np.arange(n_tokens)
+    chosen = np.random.default_rng(seed).choice(n_tokens - 1, size=max_tokens - 1, replace=False)
+    return np.sort(np.concatenate(([0], chosen + 1)))
+
+
+def cuda_compute_dtype() -> torch.dtype:
+    if torch.cuda.is_bf16_supported():
+        return torch.bfloat16
+    return torch.float16
 
 
 def resolve_device(requested: str) -> str:
@@ -147,10 +192,8 @@ def selected_stems(dataset: str, pair: str | None, weighted: bool) -> list[str]:
 
 
 def strategies_for(requested: str | None, attention_available: bool, source: str) -> list[str]:
-    if requested == 'full_attention' and not attention_available:
-        raise SystemExit(
-            f'{source} has no attention weights. full_attention needs a --weighted extract.'
-        )
+    if requested in ('cls_attention', 'full_attention') and not attention_available:
+        raise SystemExit(f'{source} has no attention weights. {requested} needs a weighted extract.')
     if requested:
         return [requested]
     names = [name for name in STRATEGIES if name != 'full_attention' or attention_available]
@@ -189,44 +232,57 @@ def hidden_states_for_image(processor, model, device, image) -> torch.Tensor:
     return all_hidden_states[1:, 0]
 
 
-def get_model_interchange_pred(model, base_hidden_states, source_hidden_states, layer: int, chunk: int | None = None) -> torch.Tensor:
-    """Class logits after swapping each token at one layer. Shape is (tokens, classes)."""
-    n_tokens = base_hidden_states.shape[0]
-    # One forward for every token on GPU. CPU stays in small chunks so the
-    # (chunk, tokens, hidden) activation fits in memory.
+def get_model_interchange_pred(
+    model,
+    base_hidden_states,
+    source_hidden_states,
+    layer: int,
+    token_index: torch.Tensor,
+    chunk: int | None = None,
+) -> torch.Tensor:
+    """Class logits after swapping the selected tokens at one layer. Shape is (selected, classes)."""
+    n_selected = token_index.numel()
+    # One forward for every selected token on GPU. CPU stays in small chunks.
     if chunk is None:
-        chunk = n_tokens if base_hidden_states.is_cuda else 32
+        chunk = n_selected if base_hidden_states.is_cuda else 32
     logits = []
     with torch.inference_mode():
-        for chunk_start in range(0, n_tokens, chunk):
-            chunk_stop = min(chunk_start + chunk, n_tokens)
-            chunk_indices = torch.arange(chunk_start, chunk_stop, device=base_hidden_states.device)
-            num_tokens_in_chunk = chunk_indices.numel()
-            # batch is (num_tokens_in_chunk, num_tokens, hidden): one row per swapped token.
+        for chunk_start in range(0, n_selected, chunk):
+            chunk_tokens = token_index[chunk_start:chunk_start + chunk]
+            num_tokens_in_chunk = chunk_tokens.numel()
+            # batch is (chunk, all tokens, hidden): one row per swapped token.
             batch = base_hidden_states.unsqueeze(0).expand(num_tokens_in_chunk, -1, -1).clone()
             rows = torch.arange(num_tokens_in_chunk, device=base_hidden_states.device)
-            batch[rows, chunk_indices] = source_hidden_states[chunk_indices]
+            batch[rows, chunk_tokens] = source_hidden_states[chunk_tokens]
 
             for block in model.vit.layers[layer + 1:]:
                 batch = block(batch)
-            batch = model.vit.layernorm(batch)
-            logits.append(model.classifier(batch[:, 0]))
+            cls = model.vit.layernorm(batch[:, :1])
+            logits.append(model.classifier(cls[:, 0]))
 
     return torch.cat(logits, dim=0)
 
 
-def model_interchange_signs(model, base_hidden_states, source_hidden_states, positive_index: int, negative_index: int) -> np.ndarray:
-    """ViT class sign after each token interchange. Shape is (tokens, layers)."""
+def model_interchange_signs(
+    model,
+    base_hidden_states,
+    source_hidden_states,
+    positive_index: int,
+    negative_index: int,
+    token_index: torch.Tensor,
+    layers: list[int],
+) -> np.ndarray:
+    """ViT class sign after each selected interchange. Shape is (tokens, layers)."""
     autocast = (
-        torch.autocast(device_type='cuda', dtype=torch.bfloat16)
+        torch.autocast(device_type='cuda', dtype=cuda_compute_dtype())
         if base_hidden_states.is_cuda
         else nullcontext()
     )
     signs = []
     with torch.inference_mode(), autocast:
-        for layer in range(base_hidden_states.shape[0]):
+        for layer in layers:
             logits = get_model_interchange_pred(
-                model, base_hidden_states[layer], source_hidden_states[layer], layer,
+                model, base_hidden_states[layer], source_hidden_states[layer], layer, token_index,
             )
             signs.append(logits[:, int(positive_index)] >= logits[:, int(negative_index)])
     stacked = torch.stack(signs, dim=1)
@@ -327,19 +383,28 @@ def hypothesis_signs(
     source: np.ndarray,
     strategy: str,
     weight: np.ndarray | None,
+    token_index: np.ndarray,
+    layers: list[int],
 ) -> np.ndarray:
-    """CLS sign for every token interchange at every layer. Shape is (tokens, layers)."""
+    """CLS sign for the selected interchanges. Shape is (tokens, layers)."""
     n_tokens, n_layers = base.shape
-    # (intervention layer, record token, token, layer). Each record starts as the base image.
-    edited = np.empty((n_layers, n_tokens, n_tokens, n_layers), dtype=base.dtype)
+    layer_index = np.asarray(layers)
+    n_selected = token_index.size
+    n_level = layer_index.size
+    # (intervention layer, selected token, token, layer). Each record starts as the base image.
+    edited = np.empty((n_level, n_selected, n_tokens, n_layers), dtype=base.dtype)
     edited[...] = base
-    tokens = np.arange(n_tokens)
-    layers = np.arange(n_layers)
-    edited[layers[:, None], tokens[None, :], tokens[None, :], layers[:, None]] = source.T
-    flat = np.ascontiguousarray(edited.reshape(n_layers * n_tokens, n_tokens, n_layers))
+    slots = np.arange(n_selected)
+    edited[
+        np.arange(n_level)[:, None],
+        slots[None, :],
+        token_index[None, :],
+        layer_index[:, None],
+    ] = source[np.ix_(token_index, layer_index)].T
+    flat = np.ascontiguousarray(edited.reshape(n_level * n_selected, n_tokens, n_layers))
     shared_weight = weight if strategy in ('cls_attention', 'full_attention') else None
     final = _propagate_fast(flat, strategy, shared_weight)
-    cls = final[:, 0, -1].reshape(n_layers, n_tokens)
+    cls = final[:, 0, -1].reshape(n_level, n_selected)
     return np.where(cls.T >= 0, 1, -1).astype(np.int8)
 
 
@@ -361,7 +426,10 @@ def score_file(
     strategies: list[str],
     sampled: list[tuple[int, int]],
     desc: str,
-) -> dict[str, float]:
+    layer_spec: str | None,
+    max_tokens: int | None,
+    seed: int,
+) -> tuple[dict[str, float], dict]:
     hidden_cache: dict[int, torch.Tensor] = {}
 
     def cached_hidden_states(index: int) -> torch.Tensor:
@@ -371,6 +439,15 @@ def score_file(
             hidden_cache[index] = hidden_states_for_image(processor, vit, device, image)
         return hidden_cache[index]
 
+    n_tokens, n_layers = raw.shape[1], raw.shape[2]
+    layers = parse_layer_slice(layer_spec, n_layers)
+    tokens = select_tokens(n_tokens, max_tokens, seed)
+    token_index = torch.as_tensor(tokens, device=device)
+    print(
+        f'Scoring {len(tokens)}/{n_tokens} tokens at layers {layers[0]}:{layers[-1] + 1}',
+        flush=True,
+    )
+
     totals = {strategy: 0.0 for strategy in strategies}
     for base_idx, source_idx in tqdm(sampled, desc=desc):
         base_strengths = raw[base_idx]
@@ -379,17 +456,30 @@ def score_file(
         source_hidden_states = cached_hidden_states(source_idx)
         weight = None if weights is None or weights[base_idx].ndim != 3 else weights[base_idx]
         model_signs = model_interchange_signs(
-            vit, base_hidden_states, source_hidden_states, positive_index, negative_index,
+            vit,
+            base_hidden_states,
+            source_hidden_states,
+            positive_index,
+            negative_index,
+            token_index,
+            layers,
         )
 
         for strategy in strategies:
             hypothesis_signs_for_pair = hypothesis_signs(
-                base_strengths, source_strengths, strategy, weight,
+                base_strengths, source_strengths, strategy, weight, tokens, layers,
             )
             totals[strategy] += float((hypothesis_signs_for_pair == model_signs).mean())
 
     n = len(sampled)
-    return {strategy: totals[strategy] / n for strategy in strategies}
+    scores = {strategy: totals[strategy] / n for strategy in strategies}
+    selection = {
+        'layers': layers,
+        'n_layers_available': n_layers,
+        'n_tokens': int(tokens.size),
+        'n_tokens_available': n_tokens,
+    }
+    return scores, selection
 
 
 def sample_pairs(n_records: int, num_pairs: int, seed: int) -> list[tuple[int, int]]:
@@ -431,7 +521,7 @@ def run_stem(args, stem: str, device_map: str, models: dict) -> None:
             label = f'{args.dataset}/{stem}'
             if len(strategies) == 1:
                 label = f'{label}/{strategies[0]}'
-            scores = score_file(
+            scores, selection = score_file(
                 raw=raw,
                 weights=weights,
                 images=images,
@@ -443,6 +533,9 @@ def run_stem(args, stem: str, device_map: str, models: dict) -> None:
                 strategies=strategies,
                 sampled=sampled,
                 desc=label,
+                layer_spec=args.layers,
+                max_tokens=args.max_tokens,
+                seed=args.seed,
             )
             for strategy, agreement in scores.items():
                 result = {
@@ -454,16 +547,25 @@ def run_stem(args, stem: str, device_map: str, models: dict) -> None:
                     'file': file_name,
                     'num_pairs': len(sampled),
                     'seed': args.seed,
+                    'layers': selection['layers'],
+                    'n_tokens': selection['n_tokens'],
+                    'n_tokens_available': selection['n_tokens_available'],
                     'agreement': agreement,
                 }
-                out = args.output_dir / args.dataset / stem / f'{strategy}.json'
+                suffix = ''
+                if selection['layers'] != list(range(selection['n_layers_available'])):
+                    suffix += f".layers{selection['layers'][0]}-{selection['layers'][-1]}"
+                if selection['n_tokens'] != selection['n_tokens_available']:
+                    suffix += f".tokens{selection['n_tokens']}"
+                out = args.output_dir / args.dataset / stem / f'{strategy}{suffix}.json'
                 write_result(out, result)
                 print(f'{args.dataset} / {stem} / {strategy}: {agreement:.4f} -> {out.relative_to(ROOT)}')
 
 
 def main() -> None:
     args = parse_args()
-    stems = selected_stems(args.dataset, args.pair, args.weighted)
+    weighted = args.weighted or args.strategy in ('cls_attention', 'full_attention')
+    stems = selected_stems(args.dataset, args.pair, weighted)
     device_map = resolve_device(args.device)
     models: dict = {}
     for stem in stems:

@@ -64,7 +64,7 @@ Compared figures go in `vit_results/<dataset>/<pair>_compared/`.
 
 ## Causal abstraction
 
-`causal_abstraction.py` samples image pairs from an existing JSONL and reports how often a propagation strategy agrees with the ViT after a token interchange. `--strategy` is one of `linear`, `quadratic`, `cls_only`, `cls_patch_only`, `cls_attention`, `full_attention`. Omit it to run every strategy. `full_attention` runs only when the JSONL contains attention weights.
+`causal_abstraction.py` samples image pairs from an existing JSONL and reports how often a propagation strategy agrees with the ViT after a token interchange. `--strategy` is one of `linear`, `quadratic`, `cls_only`, `cls_patch_only`, `cls_attention`, `full_attention`. Omit it to run every strategy. `cls_attention` and `full_attention` read the `*_weighted` JSONL files, because those hold the attention weights.
 
 One strategy, one class pair:
 
@@ -82,7 +82,11 @@ One strategy, every class pair:
 
 ```bash
 uv run causal_abstraction.py food101 --strategy linear
+uv run causal_abstraction.py food101 --strategy cls_attention
+uv run causal_abstraction.py food101 --strategy full_attention
 ```
+
+`cls_attention` and `full_attention` use `data/vit/food101/*_weighted.jsonl`.
 
 Every strategy, every class pair:
 
@@ -91,6 +95,8 @@ uv run causal_abstraction.py food101
 ```
 
 `--weighted` selects the `*_weighted` configs, same as `vision.py`. Each result is written to `causal_results/<dataset>/<pair>/<strategy>.json`. The default sample is 50 image pairs with seed 42.
+
+Intervening at an early layer reruns every later ViT block, so that is where the time goes. `--layers 8:12` scores only those layers. `--max-tokens 32` keeps the CLS token and 31 other patches. Either flag averages agreement over that subset, and the JSON filename records the subset.
 
 ## Files
 
