@@ -23,6 +23,11 @@ Every strategy, every pair:
 Add --weighted to use the *_weighted configs. Results are written under
 causal_results/<dataset>/<pair>/<strategy>.json.
 
+The strategy propagates the base image and the source image separately, pastes
+the source's propagated value into one cell, and recomputes only the cells
+downstream of that paste. The ViT still swaps the residual at that layer and
+reruns the later blocks.
+
 The cost is dominated by early layers: intervening at layer 0 reruns every
 later block, and the last layer reruns none. --layers 8:12 scores only layers
 8, 9, 10 and 11. --max-tokens 32 always keeps the CLS token and samples the
@@ -378,6 +383,120 @@ def _propagate_fast(initial: np.ndarray, strategy: str, weight: np.ndarray | Non
     raise ValueError(f'Invalid strategy: {strategy}')
 
 
+def _attention_weight(strategy: str, weight: np.ndarray | None) -> np.ndarray | None:
+    if strategy in ('cls_attention', 'full_attention'):
+        return weight
+    return None
+
+
+def _resume_after_swap(
+    initial: np.ndarray,
+    final_base: np.ndarray,
+    final_source: np.ndarray,
+    strategy: str,
+    weight: np.ndarray | None,
+    token_index: np.ndarray,
+    layer_index: np.ndarray,
+) -> np.ndarray:
+    """Paste each source cell onto the propagated base and recompute downstream cells.
+
+    Returns the resumed grids in layer-major order, shape (n_layers_selected * n_tokens_selected, tokens, layers).
+    The pasted cell stays at the source's propagated value.
+    """
+    n_tokens, n_layers = initial.shape
+    n_level = layer_index.size
+    n_selected = token_index.size
+    n = n_level * n_selected
+    token_i = np.broadcast_to(token_index[None, :], (n_level, n_selected)).reshape(-1)
+    layer_i = np.broadcast_to(layer_index[:, None], (n_level, n_selected)).reshape(-1)
+
+    final = np.broadcast_to(final_base, (n, n_tokens, n_layers)).copy()
+    rows = np.arange(n)
+    final[rows, token_i, layer_i] = final_source[token_i, layer_i]
+
+    scores = None
+    if weight is not None and strategy in ('cls_attention', 'full_attention'):
+        scores = _attention_scores_shared(weight)
+    if strategy == 'full_attention' and scores is None:
+        raise ValueError('full_attention requires attention_weights')
+
+    if strategy == 'cls_only':
+        for layer in range(1, n_layers):
+            recompute = (token_i == 0) & (layer_i < layer)
+            updated = _combine(final[:, 0, layer - 1], initial[0, layer])
+            final[recompute, 0, layer] = updated[recompute]
+        return final
+
+    if strategy == 'cls_patch_only':
+        for layer in range(n_layers):
+            # A patch reaches the CLS token on its own layer. A CLS paste is held fixed
+            # and reaches the CLS token on higher layers only.
+            recompute = np.where(token_i == 0, layer_i < layer, layer_i <= layer)
+            energy = final[:, 1:, layer].sum(axis=1)
+            if layer > 0:
+                energy = energy + final[:, 0, layer - 1]
+            updated = _combine(energy, initial[0, layer])
+            final[recompute, 0, layer] = updated[recompute]
+        return final
+
+    if strategy == 'cls_attention':
+        for layer in range(1, n_layers):
+            recompute = layer_i < layer
+            prev = final[:, :, layer - 1]
+            if scores is None:
+                energy = prev.mean(axis=1)
+            else:
+                query = scores[0, :, layer]
+                denom = query.sum()
+                if abs(denom) < 1e-12:
+                    denom = 1e-12
+                energy = (prev * query).sum(axis=1) / denom
+            updated = _combine(energy, initial[0, layer])
+            final[recompute, 0, layer] = updated[recompute]
+        return final
+
+    if strategy == 'full_attention':
+        for layer in range(1, n_layers):
+            recompute = layer_i < layer
+            query_key = scores[:, :, layer]
+            denom = query_key.sum(axis=1)
+            denom = np.where(np.abs(denom) < 1e-12, 1e-12, denom)
+            energy = (final[:, :, layer - 1] @ query_key.T) / denom
+            updated = _combine(energy, initial[:, layer])
+            final[recompute, :, layer] = updated[recompute]
+        return final
+
+    if strategy == 'linear':
+        for layer in range(n_layers):
+            on_layer = layer_i == layer
+            for token in range(n_tokens - 2, 0, -1):
+                recompute = on_layer & (token_i > token)
+                updated = _combine(final[:, token + 1, layer], initial[token, layer])
+                final[recompute, token, layer] = updated[recompute]
+            energy = np.zeros(n, dtype=initial.dtype)
+            if n_tokens > 1:
+                energy += final[:, 1, layer]
+            if layer > 0:
+                energy += final[:, 0, layer - 1]
+            recompute_cls = (layer_i < layer) | (on_layer & (token_i != 0))
+            updated = _combine(energy, initial[0, layer])
+            final[recompute_cls, 0, layer] = updated[recompute_cls]
+        return final
+
+    if strategy == 'quadratic':
+        for layer in range(n_layers):
+            on_layer = layer_i == layer
+            running = np.array(final[:, n_tokens - 1, layer], copy=True)
+            for token in range(n_tokens - 2, -1, -1):
+                recompute = on_layer & (token_i > token)
+                updated = _combine(running, initial[token, layer])
+                final[recompute, token, layer] = updated[recompute]
+                running = running + final[:, token, layer]
+        return final
+
+    raise ValueError(f'Invalid strategy: {strategy}')
+
+
 def hypothesis_signs(
     base: np.ndarray,
     source: np.ndarray,
@@ -385,25 +504,22 @@ def hypothesis_signs(
     weight: np.ndarray | None,
     token_index: np.ndarray,
     layers: list[int],
+    source_weight: np.ndarray | None = None,
 ) -> np.ndarray:
-    """CLS sign for the selected interchanges. Shape is (tokens, layers)."""
-    n_tokens, n_layers = base.shape
+    """CLS sign after pasting one propagated cell. Shape is (tokens, layers)."""
     layer_index = np.asarray(layers)
     n_selected = token_index.size
     n_level = layer_index.size
-    # (intervention layer, selected token, token, layer). Each record starts as the base image.
-    edited = np.empty((n_level, n_selected, n_tokens, n_layers), dtype=base.dtype)
-    edited[...] = base
-    slots = np.arange(n_selected)
-    edited[
-        np.arange(n_level)[:, None],
-        slots[None, :],
-        token_index[None, :],
-        layer_index[:, None],
-    ] = source[np.ix_(token_index, layer_index)].T
-    flat = np.ascontiguousarray(edited.reshape(n_level * n_selected, n_tokens, n_layers))
-    shared_weight = weight if strategy in ('cls_attention', 'full_attention') else None
-    final = _propagate_fast(flat, strategy, shared_weight)
+    base_weight = _attention_weight(strategy, weight)
+    if source_weight is None:
+        source_attention = base_weight
+    else:
+        source_attention = _attention_weight(strategy, source_weight)
+    final_base = _propagate_fast(base[None, ...], strategy, base_weight)[0]
+    final_source = _propagate_fast(source[None, ...], strategy, source_attention)[0]
+    final = _resume_after_swap(
+        base, final_base, final_source, strategy, base_weight, token_index, layer_index,
+    )
     cls = final[:, 0, -1].reshape(n_level, n_selected)
     return np.where(cls.T >= 0, 1, -1).astype(np.int8)
 
@@ -455,6 +571,7 @@ def score_file(
         base_hidden_states = cached_hidden_states(base_idx)
         source_hidden_states = cached_hidden_states(source_idx)
         weight = None if weights is None or weights[base_idx].ndim != 3 else weights[base_idx]
+        source_weight = None if weights is None or weights[source_idx].ndim != 3 else weights[source_idx]
         model_signs = model_interchange_signs(
             vit,
             base_hidden_states,
@@ -467,7 +584,7 @@ def score_file(
 
         for strategy in strategies:
             hypothesis_signs_for_pair = hypothesis_signs(
-                base_strengths, source_strengths, strategy, weight, tokens, layers,
+                base_strengths, source_strengths, strategy, weight, tokens, layers, source_weight,
             )
             totals[strategy] += float((hypothesis_signs_for_pair == model_signs).mean())
 
