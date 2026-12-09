@@ -10,5 +10,9 @@ source /vol/gpudata/vz626-latentdebate/setup.sh
 /usr/bin/nvidia-smi
 which python
 
-# Run your actual job below
-uv run causal_abstraction.py food101 cheesecake_chocolate_cake --strategy linear
+# Every Food101 class pair. One ViT interchange per image pair, then these four strategies.
+uv run causal_abstraction.py food101 \
+  --strategy cls_only \
+  --strategy cls_patch_only \
+  --strategy cls_attention \
+  --strategy full_attention

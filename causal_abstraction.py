@@ -21,7 +21,9 @@ Every strategy, every pair:
     uv run causal_abstraction.py food101
 
 Add --weighted to use the *_weighted configs. Results are written under
-causal_results/<dataset>/<pair>/<strategy>.json.
+causal_results/<dataset>/<pair>/<strategy>.json. agreement is the mean of a
+(token, layer) matrix, where each entry is the fraction of image pairs that
+agree at that cell. The heatmap is saved beside the JSON.
 
 The strategy propagates the base image and the source image separately, pastes
 the source's propagated value into one cell, and recomputes only the cells
@@ -41,20 +43,35 @@ import json
 import os
 import random
 import sys
-from contextlib import nullcontext
 from itertools import combinations
 from pathlib import Path
 
-# Home is over quota on the cluster. Point caches at the volume before datasets is imported.
+# Home is over quota on the cluster. Point caches at the volume before torch is imported.
+# Triton otherwise creates ~/.triton during torch.compile and dies with errno 122.
 _VOLUME = Path('/vol/gpudata/vz626-latentdebate')
 if _VOLUME.is_dir():
-    _cache = _VOLUME / '.cache' / 'huggingface'
-    os.environ.setdefault('HF_HOME', str(_cache))
-    os.environ.setdefault('HF_DATASETS_CACHE', str(_cache / 'datasets'))
-    os.environ.setdefault('HUGGINGFACE_HUB_CACHE', str(_cache / 'hub'))
+    _cache_root = _VOLUME / '.cache'
+    _hf = _cache_root / 'huggingface'
+    os.environ.setdefault('XDG_CACHE_HOME', str(_cache_root))
+    os.environ.setdefault('HF_HOME', str(_hf))
+    os.environ.setdefault('HF_DATASETS_CACHE', str(_hf / 'datasets'))
+    os.environ.setdefault('HUGGINGFACE_HUB_CACHE', str(_hf / 'hub'))
     os.environ.setdefault('HF_HUB_DISABLE_XET', '1')
+    os.environ.setdefault('TORCH_HOME', str(_cache_root / 'torch'))
+    os.environ.setdefault('TORCHINDUCTOR_CACHE_DIR', str(_cache_root / 'torch' / 'inductor'))
+    os.environ.setdefault('TRITON_CACHE_DIR', str(_cache_root / 'triton'))
+    os.environ.setdefault('MPLCONFIGDIR', str(_cache_root / 'matplotlib'))
     os.environ.setdefault('TMPDIR', str(_VOLUME / 'tmp'))
-    Path(os.environ['TMPDIR']).mkdir(parents=True, exist_ok=True)
+    for _path in (
+        os.environ['HF_DATASETS_CACHE'],
+        os.environ['HUGGINGFACE_HUB_CACHE'],
+        os.environ['TORCH_HOME'],
+        os.environ['TORCHINDUCTOR_CACHE_DIR'],
+        os.environ['TRITON_CACHE_DIR'],
+        os.environ['MPLCONFIGDIR'],
+        os.environ['TMPDIR'],
+    ):
+        Path(_path).mkdir(parents=True, exist_ok=True)
 
 import numpy as np
 import torch
@@ -91,8 +108,9 @@ def parse_args():
     )
     parser.add_argument(
         '--strategy',
+        action='append',
         choices=STRATEGIES,
-        help='propagation strategy (omit to run every strategy)',
+        help='propagation strategy; repeat for several. Omit to run every strategy',
     )
     parser.add_argument(
         '--weighted',
@@ -196,15 +214,47 @@ def selected_stems(dataset: str, pair: str | None, weighted: bool) -> list[str]:
     return [stem_for(name, weighted) for name in pairs_for(dataset, weighted)]
 
 
-def strategies_for(requested: str | None, attention_available: bool, source: str) -> list[str]:
-    if requested in ('cls_attention', 'full_attention') and not attention_available:
-        raise SystemExit(f'{source} has no attention weights. {requested} needs a weighted extract.')
+def strategies_for(requested: list[str] | None, attention_available: bool, source: str) -> list[str]:
     if requested:
-        return [requested]
+        needs_weights = [name for name in requested if name in ('cls_attention', 'full_attention')]
+        if needs_weights and not attention_available:
+            joined = ', '.join(needs_weights)
+            raise SystemExit(f'{source} has no attention weights. {joined} needs a weighted extract.')
+        return list(dict.fromkeys(requested))
     names = [name for name in STRATEGIES if name != 'full_attention' or attention_available]
     if not attention_available:
         print(f'Skipping full_attention for {source}: no attention weights.')
     return names
+
+
+def _enable_fast_sdp() -> None:
+    """Prefer flash and mem-efficient SDPA. Sequence length 197 can fall through to the math kernel."""
+    torch.backends.cuda.enable_flash_sdp(True)
+    torch.backends.cuda.enable_mem_efficient_sdp(True)
+    torch.backends.cuda.enable_math_sdp(False)
+
+
+def _make_tail(blocks, layernorm, classifier, compile_tail: bool):
+    """Run encoder blocks from this start layer, then the CLS head."""
+    def tail(batch: torch.Tensor) -> torch.Tensor:
+        for block in blocks:
+            batch = block(batch)
+        cls = layernorm(batch[:, :1])
+        return classifier(cls[:, 0])
+
+    if compile_tail:
+        return torch.compile(tail, mode='reduce-overhead')
+    return tail
+
+
+def _install_tails(model) -> None:
+    """One tail per start layer, including the empty tail after the last block."""
+    compile_tail = next(model.parameters()).is_cuda
+    n_layers = len(model.vit.layers)
+    model._interchange_tails = [
+        _make_tail(tuple(model.vit.layers[start:]), model.vit.layernorm, model.classifier, compile_tail)
+        for start in range(n_layers + 1)
+    ]
 
 
 def load_vit(model_pretrained: str, model_device_map: str):
@@ -219,20 +269,34 @@ def load_vit(model_pretrained: str, model_device_map: str):
     model.to(model_device_map)
     model.eval()
     device = next(model.parameters()).device
+    dtype_name = 'float32'
     if device.type == 'cuda':
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
-    print(f'ViT is on {device} with {model.config._attn_implementation} attention', flush=True)
+        _enable_fast_sdp()
+        compute_dtype = cuda_compute_dtype()
+        model.to(dtype=compute_dtype)
+        dtype_name = 'bfloat16' if compute_dtype == torch.bfloat16 else 'float16'
+    _install_tails(model)
+    print(
+        f'ViT is on {device} with {model.config._attn_implementation} attention ({dtype_name})',
+        flush=True,
+    )
     return processor, model, device
 
 
 def hidden_states_for_image(processor, model, device, image) -> torch.Tensor:
     """Encoder states for one image. Shape is (layers, tokens, hidden)."""
     inputs = processor(images=image, return_tensors='pt')
-    inputs = {key: value.to(device) for key, value in inputs.items()}
+    param_dtype = next(model.parameters()).dtype
+    inputs = {
+        key: value.to(device=device, dtype=param_dtype) if torch.is_floating_point(value) else value.to(device)
+        for key, value in inputs.items()
+    }
     with torch.inference_mode():
         outputs = model(**inputs, output_hidden_states=True)
     # (num_layers, batch, num_tokens, hidden_size). Index 0 is the embedding output.
+    # Residuals stay in the model dtype, so each later swap copies a low-precision batch.
     all_hidden_states = torch.stack(outputs.hidden_states)
     return all_hidden_states[1:, 0]
 
@@ -250,8 +314,10 @@ def get_model_interchange_pred(
     # One forward for every selected token on GPU. CPU stays in small chunks.
     if chunk is None:
         chunk = n_selected if base_hidden_states.is_cuda else 32
+    # no_grad rather than inference_mode: compiled CUDA graphs reject inference-mode tensors.
+    tail = model._interchange_tails[layer + 1]
     logits = []
-    with torch.inference_mode():
+    with torch.no_grad():
         for chunk_start in range(0, n_selected, chunk):
             chunk_tokens = token_index[chunk_start:chunk_start + chunk]
             num_tokens_in_chunk = chunk_tokens.numel()
@@ -259,11 +325,7 @@ def get_model_interchange_pred(
             batch = base_hidden_states.unsqueeze(0).expand(num_tokens_in_chunk, -1, -1).clone()
             rows = torch.arange(num_tokens_in_chunk, device=base_hidden_states.device)
             batch[rows, chunk_tokens] = source_hidden_states[chunk_tokens]
-
-            for block in model.vit.layers[layer + 1:]:
-                batch = block(batch)
-            cls = model.vit.layernorm(batch[:, :1])
-            logits.append(model.classifier(cls[:, 0]))
+            logits.append(tail(batch))
 
     return torch.cat(logits, dim=0)
 
@@ -278,18 +340,12 @@ def model_interchange_signs(
     layers: list[int],
 ) -> np.ndarray:
     """ViT class sign after each selected interchange. Shape is (tokens, layers)."""
-    autocast = (
-        torch.autocast(device_type='cuda', dtype=cuda_compute_dtype())
-        if base_hidden_states.is_cuda
-        else nullcontext()
-    )
     signs = []
-    with torch.inference_mode(), autocast:
-        for layer in layers:
-            logits = get_model_interchange_pred(
-                model, base_hidden_states[layer], source_hidden_states[layer], layer, token_index,
-            )
-            signs.append(logits[:, int(positive_index)] >= logits[:, int(negative_index)])
+    for layer in layers:
+        logits = get_model_interchange_pred(
+            model, base_hidden_states[layer], source_hidden_states[layer], layer, token_index,
+        )
+        signs.append(logits[:, int(positive_index)] >= logits[:, int(negative_index)])
     stacked = torch.stack(signs, dim=1)
     return torch.where(stacked, 1, -1).to(dtype=torch.int8).cpu().numpy()
 
@@ -529,6 +585,38 @@ def write_result(path: Path, result: dict) -> None:
     path.write_text(json.dumps(result, indent=2) + '\n', encoding='utf-8')
 
 
+def write_agreement_heatmap(
+    path: Path,
+    matrix: np.ndarray,
+    token_ids: np.ndarray,
+    layers: list[int],
+    title: str,
+) -> None:
+    """Save the (token, layer) agreement matrix. Rows of the image are layers."""
+    import matplotlib.pyplot as plt
+
+    fig, ax = plt.subplots(figsize=(12, 3.5))
+    image = ax.imshow(matrix.T, vmin=0.0, vmax=1.0, aspect='auto', interpolation='nearest', cmap='viridis')
+    ax.set_xlabel('Token')
+    ax.set_ylabel('Layer')
+    ax.set_yticks(range(len(layers)))
+    ax.set_yticklabels(layers)
+    ax.invert_yaxis()
+    if token_ids.size <= 32:
+        ax.set_xticks(range(token_ids.size))
+        ax.set_xticklabels([str(int(token)) for token in token_ids])
+    else:
+        ticks = np.linspace(0, token_ids.size - 1, num=9, dtype=int)
+        ax.set_xticks(ticks)
+        ax.set_xticklabels([str(int(token_ids[tick])) for tick in ticks])
+    ax.set_title(title)
+    fig.colorbar(image, ax=ax, fraction=0.02, pad=0.02, label='Agreement')
+    fig.tight_layout()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+
+
 def score_file(
     *,
     raw: np.ndarray,
@@ -545,7 +633,7 @@ def score_file(
     layer_spec: str | None,
     max_tokens: int | None,
     seed: int,
-) -> tuple[dict[str, float], dict]:
+) -> tuple[dict[str, float], dict[str, np.ndarray], dict]:
     hidden_cache: dict[int, torch.Tensor] = {}
 
     def cached_hidden_states(index: int) -> torch.Tensor:
@@ -564,7 +652,9 @@ def score_file(
         flush=True,
     )
 
-    totals = {strategy: 0.0 for strategy in strategies}
+    agreement_counts = {
+        strategy: np.zeros((tokens.size, len(layers)), dtype=np.float64) for strategy in strategies
+    }
     for base_idx, source_idx in tqdm(sampled, desc=desc):
         base_strengths = raw[base_idx]
         source_strengths = raw[source_idx]
@@ -586,17 +676,19 @@ def score_file(
             hypothesis_signs_for_pair = hypothesis_signs(
                 base_strengths, source_strengths, strategy, weight, tokens, layers, source_weight,
             )
-            totals[strategy] += float((hypothesis_signs_for_pair == model_signs).mean())
+            agreement_counts[strategy] += hypothesis_signs_for_pair == model_signs
 
     n = len(sampled)
-    scores = {strategy: totals[strategy] / n for strategy in strategies}
+    matrices = {strategy: agreement_counts[strategy] / n for strategy in strategies}
+    scores = {strategy: float(matrix.mean()) for strategy, matrix in matrices.items()}
     selection = {
         'layers': layers,
+        'token_ids': tokens,
         'n_layers_available': n_layers,
         'n_tokens': int(tokens.size),
         'n_tokens_available': n_tokens,
     }
-    return scores, selection
+    return scores, matrices, selection
 
 
 def sample_pairs(n_records: int, num_pairs: int, seed: int) -> list[tuple[int, int]]:
@@ -638,7 +730,7 @@ def run_stem(args, stem: str, device_map: str, models: dict) -> None:
             label = f'{args.dataset}/{stem}'
             if len(strategies) == 1:
                 label = f'{label}/{strategies[0]}'
-            scores, selection = score_file(
+            scores, matrices, selection = score_file(
                 raw=raw,
                 weights=weights,
                 images=images,
@@ -655,6 +747,7 @@ def run_stem(args, stem: str, device_map: str, models: dict) -> None:
                 seed=args.seed,
             )
             for strategy, agreement in scores.items():
+                matrix = matrices[strategy]
                 result = {
                     'dataset': args.dataset,
                     'pair': stem,
@@ -668,6 +761,7 @@ def run_stem(args, stem: str, device_map: str, models: dict) -> None:
                     'n_tokens': selection['n_tokens'],
                     'n_tokens_available': selection['n_tokens_available'],
                     'agreement': agreement,
+                    'agreement_by_cell': matrix.tolist(),
                 }
                 suffix = ''
                 if selection['layers'] != list(range(selection['n_layers_available'])):
@@ -675,13 +769,26 @@ def run_stem(args, stem: str, device_map: str, models: dict) -> None:
                 if selection['n_tokens'] != selection['n_tokens_available']:
                     suffix += f".tokens{selection['n_tokens']}"
                 out = args.output_dir / args.dataset / stem / f'{strategy}{suffix}.json'
+                heatmap = out.with_suffix('.png')
                 write_result(out, result)
-                print(f'{args.dataset} / {stem} / {strategy}: {agreement:.4f} -> {out.relative_to(ROOT)}')
+                write_agreement_heatmap(
+                    heatmap,
+                    matrix,
+                    selection['token_ids'],
+                    selection['layers'],
+                    title=f'{args.dataset} / {stem} / {strategy}',
+                )
+                print(
+                    f'{args.dataset} / {stem} / {strategy}: {agreement:.4f} -> '
+                    f'{out.relative_to(ROOT)} , {heatmap.relative_to(ROOT)}'
+                )
 
 
 def main() -> None:
     args = parse_args()
-    weighted = args.weighted or args.strategy in ('cls_attention', 'full_attention')
+    weighted = args.weighted or any(
+        name in ('cls_attention', 'full_attention') for name in (args.strategy or [])
+    )
     stems = selected_stems(args.dataset, args.pair, weighted)
     device_map = resolve_device(args.device)
     models: dict = {}

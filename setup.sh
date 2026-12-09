@@ -38,6 +38,8 @@ export HF_DATASETS_CACHE="$HF_HOME/datasets"
 export HUGGINGFACE_HUB_CACHE="$HF_HOME/hub"
 export TRANSFORMERS_CACHE="$HF_HOME/transformers"
 export TORCH_HOME="$ROOT/.cache/torch"
+export TORCHINDUCTOR_CACHE_DIR="$TORCH_HOME/inductor"
+export TRITON_CACHE_DIR="$ROOT/.cache/triton"
 export MPLCONFIGDIR="$ROOT/.cache/matplotlib"
 export PIP_CACHE_DIR="$ROOT/.cache/pip"
 export TMPDIR="$ROOT/tmp"
@@ -53,6 +55,8 @@ mkdir -p \
   "$HF_DATASETS_CACHE" \
   "$HUGGINGFACE_HUB_CACHE" \
   "$TORCH_HOME" \
+  "$TORCHINDUCTOR_CACHE_DIR" \
+  "$TRITON_CACHE_DIR" \
   "$MPLCONFIGDIR" \
   "$PIP_CACHE_DIR" \
   "$TMPDIR"
