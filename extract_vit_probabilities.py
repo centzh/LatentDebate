@@ -19,6 +19,19 @@ logger = logging.get_logger(__name__)
 
 HERE = Path(__file__).resolve().parent
 
+_CIFAR10C_CLASSES = [
+    "airplane",
+    "automobile",
+    "bird",
+    "cat",
+    "deer",
+    "dog",
+    "frog",
+    "horse",
+    "ship",
+    "truck",
+]
+
 def check_config(cfg: dict):
     hub_id = cfg.get("dataset", {}).get("hub_id")
     split = cfg.get("dataset", {}).get("split")
@@ -57,6 +70,63 @@ def get_label(dataset, label_name: str) -> int:
 
 def get_label_name(dataset, label_idx: int) -> str:
     return dataset.features.get("label").int2str(label_idx)
+
+
+def samples_per_dataset(extract_config: Path) -> int | None:
+    """Sample size lives only in the matching table1 JSON."""
+    table1 = HERE / "table1" / "vit" / extract_config.parent.name / f"{extract_config.stem}.json"
+    if not table1.is_file():
+        return None
+    return json.loads(table1.read_text(encoding="utf-8"))["samples_per_dataset"]
+
+
+def load_cifar10_c(severity=None, include_classes=None, limit=None):
+    """Local CIFAR-10-C .npy files as a Hugging Face dataset.
+
+    Each corruption file stacks severities 1-5, 10000 images each.
+    Collection stops once ``limit`` images have the requested labels.
+    """
+    from datasets import ClassLabel, Dataset, Features, Image
+    from PIL import Image as PILImage
+
+    if severity is not None and severity not in range(1, 6):
+        raise ValueError("CIFAR-10-C severity must be an integer from 1 to 5.")
+
+    root = HERE / "CIFAR-10-C"
+    allowed = None
+    if include_classes is not None:
+        names = {name: index for index, name in enumerate(_CIFAR10C_CLASSES)}
+        allowed = {names[name] for name in include_classes}
+
+    labels = np.load(root / "labels.npy")
+    block = len(labels) // 5
+    sl = slice((severity - 1) * block, severity * block) if severity else slice(None)
+    labels = labels[sl]
+
+    images_out = []
+    labels_out = []
+    paths = sorted(path for path in root.glob("*.npy") if path.name != "labels.npy")
+    for path in paths:
+        if limit is not None and len(images_out) >= limit:
+            break
+        corruption = np.load(path, mmap_mode="r")[sl]
+        for image, label in zip(corruption, labels):
+            label = int(label)
+            if allowed is not None and label not in allowed:
+                continue
+            images_out.append(PILImage.fromarray(np.array(image)))
+            labels_out.append(label)
+            if limit is not None and len(images_out) >= limit:
+                break
+
+    features = Features({
+        "image": Image(),
+        "label": ClassLabel(names=_CIFAR10C_CLASSES),
+    })
+    return Dataset.from_dict(
+        {"image": images_out, "label": labels_out},
+        features=features,
+    )
 
 
 def select_dataset(dataset, include_classes: list[str] | None):
@@ -139,8 +209,19 @@ def main():
     login()
 
     # Load dataset
-    full_dataset = load_dataset(hub_id, split=split)
-    dataset = select_dataset(full_dataset, include_classes)
+    sample_size = samples_per_dataset(args.config)
+    if hub_id == "CIFAR-10-C":
+        dataset = load_cifar10_c(
+            cfg.get("dataset", {}).get("severity"),
+            include_classes,
+            sample_size,
+        )
+        full_dataset = dataset
+    else:
+        full_dataset = load_dataset(hub_id, split=split)
+        dataset = select_dataset(full_dataset, include_classes)
+        if sample_size is not None:
+            dataset = dataset.select(range(min(sample_size, len(dataset))))
     positive_label = get_label(full_dataset, positive_class)
     negative_label = get_label(full_dataset, negative_class)
 
@@ -158,6 +239,8 @@ def main():
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
+    n_images = 0
+    n_misclassified = 0
     with output_path.open("w", encoding="utf-8") as f:
         for instance in tqdm(dataset, desc="Calculating initial strengths"):
             image_path = instance.get("img") or instance.get("image")
@@ -174,6 +257,8 @@ def main():
             # Logits is shape (batch_size, num_classes)
             pred_label = outputs.logits.argmax(-1).item()
             pred_label_name = get_label_name(full_dataset, pred_label)
+            n_images += 1
+            n_misclassified += int(pred_label) != int(label)
 
             # Hidden states is shape (num_layers, batch_size, num_tokens, hidden_size)
             # Stack hidden states and squeeze to remove batch dimension
@@ -223,7 +308,9 @@ def main():
                 data["weights"] = weights.tolist()
             f.write(json.dumps(data) + "\n")
 
-    print(f"Completed writing initial strengths to %s", output_path.resolve())
+    rate = n_misclassified / n_images
+    print(f"Misclassification rate: {rate:.4f} ({n_misclassified}/{n_images})")
+    print(f"Completed writing initial strengths to {output_path.resolve()}")
     print(f"Time taken: {time.time() - start_time:.1f}")
 
 if __name__ == "__main__":

@@ -27,6 +27,9 @@ from plots import (
 from propagate import propagate
 
 HERE = Path(__file__).resolve().parent
+_REPO_ROOT = str(HERE.parent)
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
 _VISION_DATASET_CACHE: dict[tuple, object] = {}
 _LABEL_FEATURE_CACHE: dict[tuple, object] = {}
 
@@ -38,8 +41,14 @@ def dataset_label_feature(config: dict):
         return None
     hub_id = vd['hub_id']
     split = vd.get('split', 'test')
-    cache_key = (hub_id, split)
+    cache_key = (hub_id, split, vd.get('severity'))
     if cache_key in _LABEL_FEATURE_CACHE:
+        return _LABEL_FEATURE_CACHE[cache_key]
+    if hub_id == 'CIFAR-10-C':
+        from datasets import ClassLabel
+        from extract_vit_probabilities import _CIFAR10C_CLASSES
+
+        _LABEL_FEATURE_CACHE[cache_key] = ClassLabel(names=_CIFAR10C_CLASSES)
         return _LABEL_FEATURE_CACHE[cache_key]
     from datasets import load_dataset
 
@@ -77,9 +86,24 @@ def load_vision_image_dataset(config: dict):
         config['positive_class'],
         config['negative_class'],
     ]
-    cache_key = (hub_id, split, tuple(include_classes))
+    severity = vd.get('severity')
+    sample_size = config['samples_per_dataset']
+    cache_key = (hub_id, split, severity, sample_size, tuple(include_classes))
     if cache_key in _VISION_DATASET_CACHE:
         return _VISION_DATASET_CACHE[cache_key]
+
+    if hub_id == 'CIFAR-10-C':
+        from extract_vit_probabilities import load_cifar10_c
+
+        print(
+            f'Loading CIFAR-10-C severity {severity}; keeping {", ".join(include_classes)}',
+            flush=True,
+        )
+        dataset = load_cifar10_c(severity, include_classes, sample_size)
+        rows = [dataset[i] for i in range(len(dataset))]
+        _VISION_DATASET_CACHE[cache_key] = rows
+        print(f'Kept {len(rows)} images', flush=True)
+        return rows
 
     streamed = load_dataset(hub_id, split=split, streaming=True)
     allowed = {streamed.features['label'].str2int(name) for name in include_classes}
