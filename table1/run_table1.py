@@ -87,8 +87,9 @@ def load_vision_image_dataset(config: dict):
         config['negative_class'],
     ]
     severity = vd.get('severity')
+    corruption = vd.get('corruption', 'glass_blur')
     sample_size = config['samples_per_dataset']
-    cache_key = (hub_id, split, severity, sample_size, tuple(include_classes))
+    cache_key = (hub_id, split, severity, corruption, sample_size, tuple(include_classes))
     if cache_key in _VISION_DATASET_CACHE:
         return _VISION_DATASET_CACHE[cache_key]
 
@@ -96,10 +97,15 @@ def load_vision_image_dataset(config: dict):
         from extract_vit_probabilities import load_cifar10_c
 
         print(
-            f'Loading CIFAR-10-C severity {severity}; keeping {", ".join(include_classes)}',
+            f'Loading CIFAR-10-C {corruption} severity {severity}; keeping {", ".join(include_classes)}',
             flush=True,
         )
-        dataset = load_cifar10_c(severity, include_classes, sample_size)
+        dataset = load_cifar10_c(
+            severity,
+            include_classes,
+            sample_size,
+            corruption=corruption,
+        )
         rows = [dataset[i] for i in range(len(dataset))]
         _VISION_DATASET_CACHE[cache_key] = rows
         print(f'Kept {len(rows)} images', flush=True)
@@ -108,7 +114,13 @@ def load_vision_image_dataset(config: dict):
     streamed = load_dataset(hub_id, split=split, streaming=True)
     allowed = {streamed.features['label'].str2int(name) for name in include_classes}
     print(f'Streaming {hub_id} {split}; keeping {", ".join(include_classes)}', flush=True)
-    rows = [row for row in streamed if row['label'] in allowed]
+    rows = []
+    for row in streamed:
+        if row['label'] not in allowed:
+            continue
+        rows.append(row)
+        if len(rows) >= sample_size:
+            break
     _VISION_DATASET_CACHE[cache_key] = rows
     print(f'Kept {len(rows)} images', flush=True)
     return rows
