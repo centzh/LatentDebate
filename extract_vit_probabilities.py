@@ -80,11 +80,19 @@ def samples_per_dataset(extract_config: Path) -> int | None:
     return json.loads(table1.read_text(encoding="utf-8"))["samples_per_dataset"]
 
 
-def load_cifar10_c(severity=None, include_classes=None, limit=None):
+def class_match_indices(labels, include_ids, limit=None) -> np.ndarray:
+    """First matching positions, in dataset order. Same indices for CIFAR-10 and CIFAR-10-C."""
+    indices = np.nonzero(np.isin(np.asarray(labels), list(include_ids)))[0]
+    if limit is not None:
+        indices = indices[:limit]
+    return indices
+
+
+def load_cifar10_c(severity=None, include_classes=None, limit=None, corruption="glass_blur"):
     """Local CIFAR-10-C .npy files as a Hugging Face dataset.
 
-    Each corruption file stacks severities 1-5, 10000 images each.
-    Collection stops once ``limit`` images have the requested labels.
+    Each corruption file stacks severities 1-5, 10000 images each, in CIFAR-10 test order.
+    The kept rows are the same test indices CIFAR-10 keeps for that class pair.
     """
     from datasets import ClassLabel, Dataset, Features, Image
     from PIL import Image as PILImage
@@ -93,38 +101,30 @@ def load_cifar10_c(severity=None, include_classes=None, limit=None):
         raise ValueError("CIFAR-10-C severity must be an integer from 1 to 5.")
 
     root = HERE / "CIFAR-10-C"
-    allowed = None
-    if include_classes is not None:
-        names = {name: index for index, name in enumerate(_CIFAR10C_CLASSES)}
-        allowed = {names[name] for name in include_classes}
+    path = root / f"{corruption}.npy"
+    if not path.is_file():
+        known = sorted(p.stem for p in root.glob("*.npy") if p.name != "labels.npy")
+        raise FileNotFoundError(f"Unknown CIFAR-10-C corruption {corruption!r}. Known: {', '.join(known)}")
+
+    names = {name: index for index, name in enumerate(_CIFAR10C_CLASSES)}
+    allowed = list(names.values()) if include_classes is None else [names[name] for name in include_classes]
 
     labels = np.load(root / "labels.npy")
     block = len(labels) // 5
     sl = slice((severity - 1) * block, severity * block) if severity else slice(None)
     labels = labels[sl]
-
-    images_out = []
-    labels_out = []
-    paths = sorted(path for path in root.glob("*.npy") if path.name != "labels.npy")
-    for path in paths:
-        if limit is not None and len(images_out) >= limit:
-            break
-        corruption = np.load(path, mmap_mode="r")[sl]
-        for image, label in zip(corruption, labels):
-            label = int(label)
-            if allowed is not None and label not in allowed:
-                continue
-            images_out.append(PILImage.fromarray(np.array(image)))
-            labels_out.append(label)
-            if limit is not None and len(images_out) >= limit:
-                break
+    indices = class_match_indices(labels, allowed, limit)
+    images = np.load(path, mmap_mode="r")[sl]
 
     features = Features({
         "image": Image(),
         "label": ClassLabel(names=_CIFAR10C_CLASSES),
     })
     return Dataset.from_dict(
-        {"image": images_out, "label": labels_out},
+        {
+            "image": [PILImage.fromarray(np.array(images[i])) for i in indices],
+            "label": [int(labels[i]) for i in indices],
+        },
         features=features,
     )
 
@@ -215,13 +215,14 @@ def main():
             cfg.get("dataset", {}).get("severity"),
             include_classes,
             sample_size,
+            corruption=cfg.get("dataset", {}).get("corruption", "glass_blur"),
         )
         full_dataset = dataset
     else:
         full_dataset = load_dataset(hub_id, split=split)
-        dataset = select_dataset(full_dataset, include_classes)
-        if sample_size is not None:
-            dataset = dataset.select(range(min(sample_size, len(dataset))))
+        allowed = [get_label(full_dataset, name) for name in include_classes]
+        indices = class_match_indices(full_dataset["label"], allowed, sample_size)
+        dataset = full_dataset.select(indices.tolist())
     positive_label = get_label(full_dataset, positive_class)
     negative_label = get_label(full_dataset, negative_class)
 
