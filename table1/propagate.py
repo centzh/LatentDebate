@@ -77,8 +77,12 @@ def propagate(
                     energy += final[:, token, layer - 1]
 
             elif quadratic:
-                # Aggregate from all preceding tokens on the same layer.
+                # Aggregate from all higher-index tokens on the same layer.
                 energy += final[:, token + 1:, layer].sum(axis=1)
+
+                # CLS also reads the CLS token from the layer below.
+                if token == 0 and layer > 0:
+                    energy += final[:, token, layer - 1]
 
             # Cross-layer architectures
             elif cls_attention:

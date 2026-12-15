@@ -21,7 +21,8 @@ higher token indices toward lower ones):
 - linear / debate_weighted: each token connects to the next-higher token on
   the same layer, and consecutive CLS tokens connect across layers.
   ``debate_weighted`` is the same propagation call as ``linear``.
-- quadratic: every pair of tokens on the same layer is connected.
+- quadratic: every pair of tokens on the same layer is connected, and
+  consecutive CLS tokens connect across layers.
 - cls_attention: every token on layer L-1 connects to the CLS token on layer L.
 - full_attention: every token on layer L-1 connects to every token on layer L.
   Requires attention weights. Attention changes the propagated values, and
@@ -116,6 +117,8 @@ def num_attack_edges(
     start, end = layer_start, layer_end
     if start == end:
         return count
+    
+    from IPython import embed
 
     def _vertical(cls: np.ndarray) -> np.ndarray:
         """CLS edges that arrive on a layer inside this region."""
@@ -145,10 +148,12 @@ def num_attack_edges(
             dst = region[:, token, :]
             src = region[:, token + 1 :, :]
             count += (src != dst[:, None, :]).sum(axis=(1, 2))
+        count += _vertical(signs[:, 0, :])
 
     elif strategy == 'cls_attention':
         first = max(start, 1)
         if first < end:
+            embed(  )
             cls_next = signs[:, 0, first:end]
             prev = signs[:, :, first - 1:end - 1]
             count += (prev != cls_next[:, None, :]).sum(axis=(1, 2))
@@ -156,6 +161,7 @@ def num_attack_edges(
     elif strategy == 'full_attention':
         first = max(start, 1)
         for layer in range(first, end):
+            embed()
             prev = signs[:, :, layer - 1]
             curr = signs[:, :, layer]
             count += (prev[:, :, None] != curr[:, None, :]).sum(axis=(1, 2))
@@ -261,7 +267,6 @@ def extract_features(
                 layer_end=end,
             )
             regional.append((avg_init, var_init, avg_fin, var_fin, attacks_init, attacks_fin))
-            from IPython import embed; embed()
         for index in range(initial.shape[0]):
             row = {
                 'index': index + index_offset,
@@ -272,7 +277,6 @@ def extract_features(
             if pair is not None:
                 row = {'pair': pair, **row}
             rows.append(row)
-            from IPython import embed; embed()
     return rows
 
 

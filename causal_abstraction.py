@@ -432,7 +432,10 @@ def _propagate_fast(initial: np.ndarray, strategy: str, weight: np.ndarray | Non
             final[:, n_tokens - 1, layer] = initial[:, n_tokens - 1, layer]
             running = np.array(final[:, n_tokens - 1, layer], copy=True)
             for token in range(n_tokens - 2, -1, -1):
-                final[:, token, layer] = _combine(running, initial[:, token, layer])
+                energy = running
+                if token == 0 and layer > 0:
+                    energy = energy + final[:, 0, layer - 1]
+                final[:, token, layer] = _combine(energy, initial[:, token, layer])
                 running += final[:, token, layer]
         return final
 
@@ -544,8 +547,13 @@ def _resume_after_swap(
             on_layer = layer_i == layer
             running = np.array(final[:, n_tokens - 1, layer], copy=True)
             for token in range(n_tokens - 2, -1, -1):
-                recompute = on_layer & (token_i > token)
-                updated = _combine(running, initial[token, layer])
+                energy = running
+                if token == 0 and layer > 0:
+                    energy = energy + final[:, 0, layer - 1]
+                    recompute = (layer_i < layer) | (on_layer & (token_i != 0))
+                else:
+                    recompute = on_layer & (token_i > token)
+                updated = _combine(energy, initial[token, layer])
                 final[recompute, token, layer] = updated[recompute]
                 running = running + final[:, token, layer]
         return final
