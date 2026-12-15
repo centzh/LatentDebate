@@ -1,15 +1,16 @@
-"""Extract AvgInit, VarInit, AvgFin, VarFin, and NumAttk for each Table 1 strategy.
+"""Extract AvgInit, VarInit, AvgFin, VarFin, NumAttkInit, and NumAttkFin per strategy.
 
 The 12 ViT layers are split into three equal regions, layers 0–3, 4–7, and
-8–11. Each example and strategy gets 15 columns: AvgInit, VarInit, AvgFin, and
-VarFin on each region, then NumAttk on each region. Means and variances use
-the tokens and layers inside that region. An attack edge is counted in the
-region of its receiving layer, so the three NumAttk columns sum to the full
-graph.
+8–11. Each example and strategy gets 18 columns: AvgInit, VarInit, AvgFin, and
+VarFin on each region, then NumAttkInit on each region, then NumAttkFin.
+Means and variances use the tokens and layers inside that region. An attack
+edge is counted in the region of its receiving layer, so each triplet sums to
+the full graph.
 
-NumAttk is the number of attack edges in the graph that ``propagate`` uses for
-that strategy. An edge is an attack when the two endpoints have different
-initial polarity (``sign`` differs, so exact zeros are their own polarity).
+Both counts use the graph that ``propagate`` uses for that strategy. An edge
+is an attack when the two endpoints have different polarity (``sign`` differs,
+so exact zeros are their own polarity). NumAttkInit takes that sign from the
+input matrix. NumAttkFin takes it from the propagated matrix.
 
 Graphs follow ``propagate`` (token 0 is CLS; within a layer, energy flows from
 higher token indices toward lower ones):
@@ -23,8 +24,8 @@ higher token indices toward lower ones):
 - quadratic: every pair of tokens on the same layer is connected.
 - cls_attention: every token on layer L-1 connects to the CLS token on layer L.
 - full_attention: every token on layer L-1 connects to every token on layer L.
-  Requires attention weights. Attention changes the propagated values, not
-  which pairs count as edges.
+  Requires attention weights. Attention changes the propagated values, and
+  therefore which edges are attacks. It does not change which pairs are edges.
 
 Pass ``--lump`` to pool every example into one mean, one variance, and one
 attack-edge total per strategy. With ``--config-dir``, each class pair is
@@ -65,7 +66,8 @@ FEATURE_NAMES = (
             f'VarFin_{index}',
         )
     ),
-    *(f'NumAttk_{index}' for index in range(N_LAYER_REGIONS)),
+    *(f'NumAttkInit_{index}' for index in range(N_LAYER_REGIONS)),
+    *(f'NumAttkFin_{index}' for index in range(N_LAYER_REGIONS)),
 )
 
 
@@ -90,19 +92,25 @@ def _polarity(values: np.ndarray) -> np.ndarray:
 
 
 def num_attack_edges(
-    initial: np.ndarray,
+    strengths: np.ndarray,
     strategy: str,
     *,
     layer_start: int = 0,
     layer_end: int | None = None,
 ) -> np.ndarray:
-    """Count attack edges whose receiving layer is in ``[layer_start, layer_end)``."""
+    """Count attack edges whose receiving layer is in ``[layer_start, layer_end)``.
+
+    Polarity is the sign of ``strengths``. Pass the input matrix for NumAttkInit
+    and the propagated matrix for NumAttkFin.
+    """
     if strategy == 'debate_weighted':
         strategy = 'linear'
-    if initial.ndim != 3:
-        raise ValueError(f'initial must be (records, tokens, layers), got {initial.shape}')
+    if strengths.ndim != 3:
+        raise ValueError(
+            f'strengths must be (records, tokens, layers), got {strengths.shape}'
+        )
 
-    signs = _polarity(initial)
+    signs = _polarity(strengths)
     num_records, num_tokens, num_layers = signs.shape
     if layer_end is None:
         layer_end = num_layers
@@ -205,18 +213,20 @@ def propagate_strategies(
 
 
 def _region_values(regional: list[tuple], index: int) -> list[float | int]:
-    """Table 2 order: four continuous stats per region, then one attack count per region."""
+    """Four continuous stats per region, then NumAttkInit, then NumAttkFin."""
     continuous = []
-    attacks = []
-    for avg_init, var_init, avg_fin, var_fin, attack in regional:
+    attacks_init = []
+    attacks_fin = []
+    for avg_init, var_init, avg_fin, var_fin, attack_init, attack_fin in regional:
         continuous.extend((
             float(avg_init[index]),
             float(var_init[index]),
             float(avg_fin[index]),
             float(var_fin[index]),
         ))
-        attacks.append(int(attack[index]))
-    return continuous + attacks
+        attacks_init.append(int(attack_init[index]))
+        attacks_fin.append(int(attack_fin[index]))
+    return continuous + attacks_init + attacks_fin
 
 
 def extract_features(
@@ -227,7 +237,7 @@ def extract_features(
     pair: str | None = None,
     index_offset: int = 0,
 ) -> list[dict]:
-    """One row per sample and strategy, with 15 region features."""
+    """One row per sample and strategy, with 18 region features."""
     initial = np.asarray(initial, dtype=np.float64)
     if propagated is None:
         propagated = propagate_strategies(initial, attention_weights)
@@ -242,13 +252,19 @@ def extract_features(
         for start, end in regions:
             avg_init, var_init = mean_and_variance(initial[:, :, start:end])
             avg_fin, var_fin = mean_and_variance(final[:, :, start:end])
-            attacks = num_attack_edges(
+            attacks_init = num_attack_edges(
                 initial,
                 strategy,
                 layer_start=start,
                 layer_end=end,
             )
-            regional.append((avg_init, var_init, avg_fin, var_fin, attacks))
+            attacks_fin = num_attack_edges(
+                final,
+                strategy,
+                layer_start=start,
+                layer_end=end,
+            )
+            regional.append((avg_init, var_init, avg_fin, var_fin, attacks_init, attacks_fin))
         for index in range(initial.shape[0]):
             row = {
                 'index': index + index_offset,
@@ -296,7 +312,8 @@ class FeaturePool:
         self.regions: list[tuple[int, int]] | None = None
         self.initial: list[_Moments] = []
         self.final: dict[str, list[_Moments]] = {}
-        self.attacks: dict[str, list[int]] = {}
+        self.attacks_init: dict[str, list[int]] = {}
+        self.attacks_fin: dict[str, list[int]] = {}
         self.n_examples = 0
         self.seen: set[str] = set()
 
@@ -306,7 +323,8 @@ class FeaturePool:
             self.regions = regions
             self.initial = [_Moments() for _ in regions]
             self.final = {name: [_Moments() for _ in regions] for name in STRATEGIES}
-            self.attacks = {name: [0 for _ in regions] for name in STRATEGIES}
+            self.attacks_init = {name: [0 for _ in regions] for name in STRATEGIES}
+            self.attacks_fin = {name: [0 for _ in regions] for name in STRATEGIES}
         elif self.regions != regions:
             raise ValueError(f'region mismatch: {self.regions} vs {regions}')
 
@@ -320,8 +338,14 @@ class FeaturePool:
             self.seen.add(strategy)
             for region_index, (start, end) in enumerate(self.regions or []):
                 self.final[strategy][region_index].add(final[:, :, start:end])
-                self.attacks[strategy][region_index] += int(num_attack_edges(
+                self.attacks_init[strategy][region_index] += int(num_attack_edges(
                     initial,
+                    strategy,
+                    layer_start=start,
+                    layer_end=end,
+                ).sum())
+                self.attacks_fin[strategy][region_index] += int(num_attack_edges(
+                    final,
                     strategy,
                     layer_start=start,
                     layer_end=end,
@@ -338,7 +362,8 @@ class FeaturePool:
         for strategy in other.seen:
             for region_index, moments in enumerate(other.final[strategy]):
                 self.final[strategy][region_index].merge(moments)
-                self.attacks[strategy][region_index] += other.attacks[strategy][region_index]
+                self.attacks_init[strategy][region_index] += other.attacks_init[strategy][region_index]
+                self.attacks_fin[strategy][region_index] += other.attacks_fin[strategy][region_index]
 
     def rows(self, pair: str) -> list[dict]:
         rows = []
@@ -352,7 +377,8 @@ class FeaturePool:
                     np.array([self.initial[region_index].variance()]),
                     np.array([moments.mean()]),
                     np.array([moments.variance()]),
-                    np.array([self.attacks[strategy][region_index]]),
+                    np.array([self.attacks_init[strategy][region_index]]),
+                    np.array([self.attacks_fin[strategy][region_index]]),
                 ))
             row = {
                 'pair': pair,
@@ -520,6 +546,7 @@ def parse_args():
 
 
 def _run_lumped(args, inputs) -> None:
+    from IPython import embed; embed()
     combined = FeaturePool()
     rows = []
     for pair, model_name, dataset_name, path in inputs:
