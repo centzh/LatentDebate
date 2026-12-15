@@ -26,10 +26,6 @@ higher token indices toward lower ones):
 - full_attention: every token on layer L-1 connects to every token on layer L.
   Requires attention weights. Attention changes the propagated values, and
   therefore which edges are attacks. It does not change which pairs are edges.
-
-Pass ``--lump`` to pool every example into one mean, one variance, and one
-attack-edge total per strategy. With ``--config-dir``, each class pair is
-pooled on its own and an ``all`` row pools every pair together.
 """
 from __future__ import annotations
 
@@ -265,6 +261,7 @@ def extract_features(
                 layer_end=end,
             )
             regional.append((avg_init, var_init, avg_fin, var_fin, attacks_init, attacks_fin))
+            from IPython import embed; embed()
         for index in range(initial.shape[0]):
             row = {
                 'index': index + index_offset,
@@ -275,120 +272,8 @@ def extract_features(
             if pair is not None:
                 row = {'pair': pair, **row}
             rows.append(row)
+            from IPython import embed; embed()
     return rows
-
-
-class _Moments:
-    """Running sum and sum of squares over every scalar entry."""
-
-    def __init__(self):
-        self.n = 0
-        self.sum = 0.0
-        self.sumsq = 0.0
-
-    def add(self, matrix: np.ndarray) -> None:
-        values = np.asarray(matrix, dtype=np.float64).ravel()
-        self.n += int(values.size)
-        self.sum += float(values.sum())
-        self.sumsq += float(np.dot(values, values))
-
-    def merge(self, other: '_Moments') -> None:
-        self.n += other.n
-        self.sum += other.sum
-        self.sumsq += other.sumsq
-
-    def mean(self) -> float:
-        return self.sum / self.n
-
-    def variance(self) -> float:
-        mean = self.mean()
-        return self.sumsq / self.n - mean * mean
-
-
-class FeaturePool:
-    """Features with every example's entries treated as one matrix, per layer region."""
-
-    def __init__(self):
-        self.regions: list[tuple[int, int]] | None = None
-        self.initial: list[_Moments] = []
-        self.final: dict[str, list[_Moments]] = {}
-        self.attacks_init: dict[str, list[int]] = {}
-        self.attacks_fin: dict[str, list[int]] = {}
-        self.n_examples = 0
-        self.seen: set[str] = set()
-
-    def _ensure(self, num_layers: int) -> None:
-        regions = layer_regions(num_layers)
-        if self.regions is None:
-            self.regions = regions
-            self.initial = [_Moments() for _ in regions]
-            self.final = {name: [_Moments() for _ in regions] for name in STRATEGIES}
-            self.attacks_init = {name: [0 for _ in regions] for name in STRATEGIES}
-            self.attacks_fin = {name: [0 for _ in regions] for name in STRATEGIES}
-        elif self.regions != regions:
-            raise ValueError(f'region mismatch: {self.regions} vs {regions}')
-
-    def add_batch(self, initial: np.ndarray, attention_weights: np.ndarray | None) -> None:
-        self._ensure(initial.shape[2])
-        propagated = propagate_strategies(initial, attention_weights)
-        self.n_examples += int(initial.shape[0])
-        for region_index, (start, end) in enumerate(self.regions or []):
-            self.initial[region_index].add(initial[:, :, start:end])
-        for strategy, final in propagated.items():
-            self.seen.add(strategy)
-            for region_index, (start, end) in enumerate(self.regions or []):
-                self.final[strategy][region_index].add(final[:, :, start:end])
-                self.attacks_init[strategy][region_index] += int(num_attack_edges(
-                    initial,
-                    strategy,
-                    layer_start=start,
-                    layer_end=end,
-                ).sum())
-                self.attacks_fin[strategy][region_index] += int(num_attack_edges(
-                    final,
-                    strategy,
-                    layer_start=start,
-                    layer_end=end,
-                ).sum())
-
-    def merge(self, other: 'FeaturePool') -> None:
-        if other.regions is None:
-            return
-        self._ensure(other.regions[-1][1])
-        self.n_examples += other.n_examples
-        self.seen |= other.seen
-        for region_index, moments in enumerate(other.initial):
-            self.initial[region_index].merge(moments)
-        for strategy in other.seen:
-            for region_index, moments in enumerate(other.final[strategy]):
-                self.final[strategy][region_index].merge(moments)
-                self.attacks_init[strategy][region_index] += other.attacks_init[strategy][region_index]
-                self.attacks_fin[strategy][region_index] += other.attacks_fin[strategy][region_index]
-
-    def rows(self, pair: str) -> list[dict]:
-        rows = []
-        for strategy in STRATEGIES:
-            if strategy not in self.seen:
-                continue
-            regional = []
-            for region_index, moments in enumerate(self.final[strategy]):
-                regional.append((
-                    np.array([self.initial[region_index].mean()]),
-                    np.array([self.initial[region_index].variance()]),
-                    np.array([moments.mean()]),
-                    np.array([moments.variance()]),
-                    np.array([self.attacks_init[strategy][region_index]]),
-                    np.array([self.attacks_fin[strategy][region_index]]),
-                ))
-            row = {
-                'pair': pair,
-                'strategy': strategy,
-                'n_examples': self.n_examples,
-            }
-            for name, value in zip(FEATURE_NAMES, _region_values(regional, 0), strict=True):
-                row[name] = value
-            rows.append(row)
-        return rows
 
 
 def _record_arrays(record: dict, path: Path) -> tuple[np.ndarray, np.ndarray | None]:
@@ -436,16 +321,6 @@ def _stack_chunk(raw: list[np.ndarray], weights: list[np.ndarray]):
     return initial, attention
 
 
-def pool_strengths(path: Path, chunk_size: int) -> FeaturePool:
-    pool = FeaturePool()
-    seen = 0
-    for initial, weights in iter_strength_chunks(path, chunk_size):
-        pool.add_batch(initial, weights)
-        seen += initial.shape[0]
-        print(f'  {path.name}: {seen} examples', flush=True)
-    return pool
-
-
 def load_strengths(path: Path) -> tuple[np.ndarray, np.ndarray | None]:
     """Load token-layer strengths, shaped (records, tokens, layers).
 
@@ -460,15 +335,6 @@ def load_strengths(path: Path) -> tuple[np.ndarray, np.ndarray | None]:
     initial = np.concatenate(raw, axis=0)
     attention = np.concatenate(weights, axis=0) if weights else None
     return initial, attention
-
-
-def write_feature_csv(path: Path, rows: list[dict]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fieldnames = list(rows[0])
-    with path.open('w', encoding='utf-8', newline='') as handle:
-        writer = csv.DictWriter(handle, fieldnames=fieldnames)
-        writer.writeheader()
-        writer.writerows(rows)
 
 
 def _print_summary(label: str, rows: list[dict]) -> None:
@@ -522,14 +388,6 @@ def parse_args():
         help='Score every config JSON in this directory (for example vit/cifar10_c)',
     )
     parser.add_argument(
-        '--lump',
-        action='store_true',
-        help=(
-            'Pool every example in a class pair into one mean, variance, and '
-            'attack-edge total. Also write an all row across every pair.'
-        ),
-    )
-    parser.add_argument(
         '--chunk-size',
         type=int,
         default=64,
@@ -545,32 +403,6 @@ def parse_args():
     return parser.parse_args()
 
 
-def _run_lumped(args, inputs) -> None:
-    from IPython import embed; embed()
-    combined = FeaturePool()
-    rows = []
-    for pair, model_name, dataset_name, path in inputs:
-        print(f'{model_name} / {dataset_name} / {pair}', flush=True)
-        pool = pool_strengths(path, args.chunk_size)
-        rows.extend(pool.rows(pair))
-        combined.merge(pool)
-        _print_lumped(pair, pool.rows(pair))
-    rows.extend(combined.rows('all'))
-    _print_lumped('all', combined.rows('all'))
-    out = args.output_dir / 'lumped_features.csv'
-    write_feature_csv(out, rows)
-    print(f'Wrote {out}', flush=True)
-
-
-def _print_lumped(label: str, rows: list[dict]) -> None:
-    if not rows:
-        return
-    print(f'{label}: {rows[0]["n_examples"]} examples lumped together', flush=True)
-    for row in rows:
-        rendered = ', '.join(f'{name}={row[name]:.4f}' for name in FEATURE_NAMES)
-        print(f'  {row["strategy"]}: {rendered}', flush=True)
-
-
 def main():
     args = parse_args()
     if args.chunk_size < 1:
@@ -581,10 +413,6 @@ def main():
         for config_path in _config_paths(args)
         for item in _inputs_for_config(config_path, args.data_dir)
     ]
-    if args.lump:
-        _run_lumped(args, inputs)
-        return
-
     _run_per_example(args, inputs)
 
 

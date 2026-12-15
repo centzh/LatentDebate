@@ -10,7 +10,7 @@
   --output-dir results/features
 ```
 
-Configs are the JSON files in `table1/vit/cifar10_c/`. Each names a class pair and a JSONL under `--data-dir`. `--config-file` can be repeated instead of `--config-dir`. `--lump` pools every image in a pair into one row and writes `lumped_features.csv`. The default writes one row per image and strategy.
+Configs are the JSON files in `table1/vit/cifar10_c/`. Each names a class pair and a JSONL under `--data-dir`. `--config-file` can be repeated instead of `--config-dir`. The script writes one row per image and strategy.
 
 ## What a row is
 
