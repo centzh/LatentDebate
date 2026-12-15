@@ -9,7 +9,7 @@ summarized as the mean and sample standard deviation across seeds.
 
 Decisions
 ---------
-- An instance is one image. Each propagation strategy is a separate 18-column
+- An instance is one image. Each propagation strategy is a separate 15-column
   feature set for that image, so each strategy gets its own classifier.
   Strategy rows are not stacked as extra training instances.
 - The label is the glass-blur mistake from
@@ -27,13 +27,12 @@ Decisions
   pairs together. Several pairs have fewer than 10 errors, so a separate model
   per pair would be fit on a handful of positive examples. AUROC is reported on
   the pooled test images and, separately, on each pair's test images.
-- Each strategy is scored on all 18 columns, and on each triplet alone. A
+- Each strategy is scored on all 15 columns, and on each triplet alone. A
   triplet is one statistic across the three layer regions, matching Table 2's
-  isolated feature groups (AvgInit, VarInit, AvgFin, VarFin), plus NumAttkInit
-  and NumAttkFin. NumAttkInit counts sign disagreements on the input matrix,
-  which is what Table 2 does. NumAttkFin counts them on the propagated matrix.
-  Table 2's Latent Debate Detector drops the earliest region; these runs keep
-  all three regions inside every triplet.
+  isolated feature groups (AvgInit, VarInit, AvgFin, VarFin), plus NumAttkInit.
+  NumAttkInit counts sign disagreements on the input matrix, which is what
+  Table 2 does. Table 2's Latent Debate Detector drops the earliest region;
+  these runs keep all three regions inside every triplet.
 """
 from __future__ import annotations
 
@@ -82,7 +81,6 @@ FEATURE_GROUPS = {
     'AvgFin': [2, 6, 10],
     'VarFin': [3, 7, 11],
     'NumAttkInit': [12, 13, 14],
-    'NumAttkFin': [15, 16, 17],
 }
 CLASSIFIER = {
     'objective': 'binary:logistic',

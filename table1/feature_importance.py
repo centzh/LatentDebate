@@ -1,14 +1,14 @@
-"""SHAP importance of the 18-feature misclassification detectors.
+"""SHAP importance of the 15-feature misclassification detectors.
 
 The full training split is the reference distribution. SHAP
 TreeExplainer uses the interventional perturbation and attributes the
-positive-class probability. Importance for each of the 18 inputs is the mean
+positive-class probability. Importance for each of the 15 inputs is the mean
 absolute SHAP value on the test images, averaged over seeds 42, 43, and 44.
 
-The joint 18-column model is explained, not the separate triplets, so the
+The joint 15-column model is explained, not the separate triplets, so the
 contributions come from one prediction. Layer regions 0–3, 4–7, and 8–11 are
 Lower, Middle, and Upper. The heatmap rows run Upper, Middle, Lower. The
-columns are NumAtkInit, NumAtkFin, VarFin, AvgFin, VarInit, AvgInit.
+columns are NumAtkInit, VarFin, AvgFin, VarInit, AvgInit.
 """
 from __future__ import annotations
 
@@ -62,14 +62,13 @@ REFERENCE_SIZE = None
 REFERENCE_SEED = 0
 REGION_ROWS = ('Upper', 'Middle', 'Lower')
 # Upper is the last layer band. Column order is the requested heatmap order.
-HEATMAP_COLUMNS = ('NumAtkInit', 'NumAtkFin', 'VarFin', 'AvgFin', 'VarInit', 'AvgInit')
+HEATMAP_COLUMNS = ('NumAtkInit', 'VarFin', 'AvgFin', 'VarInit', 'AvgInit')
 _COLUMN_OFFSET = {
     'AvgInit': 0,
     'VarInit': 1,
     'AvgFin': 2,
     'VarFin': 3,
     'NumAtkInit': None,
-    'NumAtkFin': None,
 }
 
 
@@ -77,8 +76,6 @@ def feature_index(region: int, column: str) -> int:
     """Index of one region-statistic in ``FEATURE_NAMES``."""
     if column == 'NumAtkInit':
         return 12 + region
-    if column == 'NumAtkFin':
-        return 15 + region
     return region * 4 + _COLUMN_OFFSET[column]
 
 
@@ -104,7 +101,7 @@ def positive_shap(explainer: shap.TreeExplainer, samples: np.ndarray) -> np.ndar
 
 
 def importance_matrix(mean_abs: np.ndarray) -> np.ndarray:
-    """Rows Upper, Middle, Lower. Columns NumAtkInit, NumAtkFin, VarFin, AvgFin, VarInit, AvgInit."""
+    """Rows Upper, Middle, Lower. Columns NumAtkInit, VarFin, AvgFin, VarInit, AvgInit."""
     region_for_row = (2, 1, 0)
     matrix = np.zeros((len(REGION_ROWS), len(HEATMAP_COLUMNS)), dtype=np.float64)
     for row, region in enumerate(region_for_row):
