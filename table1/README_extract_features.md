@@ -3,7 +3,7 @@
 `extract_features.py` turns each CIFAR-10-C JSONL into per-image propagation features. Run it from `table1/`.
 
 ```bash
-../.venv/bin/python extract_features.py \
+uv run extract_features.py \
   --config-dir vit/cifar10_c \
   --data-dir ../data/vit/cifar10_c \
   --chunk-size 64 \
@@ -30,4 +30,4 @@ An edge is an attack when its endpoints have different signs. Exact zeros are th
 
 ## Output
 
-`results/features/per_example_features.csv` when more than one JSONL is scored. A single config writes `{jsonl_stem}_features.csv` instead.
+`table1/results/features/per_example_features.csv` when more than one JSONL is scored. A single config writes `{jsonl_stem}_features.csv` instead.

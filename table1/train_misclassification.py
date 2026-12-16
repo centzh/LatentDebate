@@ -128,6 +128,9 @@ def glass_blur_mistakes() -> dict[str, np.ndarray]:
     severity_slice = slice((severity - 1) * block, severity * block)
     labels = labels[severity_slice]
     pairs = pair_index_sets(labels, configs, limit)
+    # Union is the set of all indices that are in any of the pairs 
+    # This is not going to be 500 * num_pairs because of duplicates 
+    # But this can be something we fix later
     union = np.unique(np.concatenate(list(pairs.values())))
     device = pick_device()
     dtype = torch.float16 if device.type in ('cuda', 'mps') else torch.float32
@@ -137,7 +140,12 @@ def glass_blur_mistakes() -> dict[str, np.ndarray]:
         dtype=dtype,
         local_files_only=True,
     ).to(device).eval()
-    images = np.asarray(np.load(DATA_ROOT / 'glass_blur.npy', mmap_mode='r')[severity_slice][union])
+    # Load all severities for glass blur corruption 
+    all_severity_images = np.asarray(np.load(DATA_ROOT / 'glass_blur.npy', mmap_mode='r'))
+    severity_images = all_severity_images[severity_slice]
+    # Only get subset of images
+    # These are images that are glass blur, highest severity, be
+    images = severity_images[union]
     predicted = predict(model, images, device)
     mistakes = {}
     for pair, indices in pairs.items():
