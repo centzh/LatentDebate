@@ -2,10 +2,13 @@
 
 Algorithm
 ---------
-Same XGBoost protocol as ``table2/run.py``: 100 trees, maximum depth 2,
-learning rate 0.03, instance subsample 0.8, column subsample 0.8, logistic
-loss. Seeds are 42, 43, and 44. Performance is AUROC on a held-out half,
-summarized as the mean and sample standard deviation across seeds.
+Same XGBoost protocol as ``table2/run.py`` except the learning rate and the
+number of trees. Those two are chosen by a grid search on an inner split of
+the training half. Maximum depth stays 2. Instance subsample is 0.8, column
+subsample is 0.8, and the loss is logistic. Seeds are 42, 43, and 44.
+Performance on the held-out half is AUROC, area under the precision-recall
+curve, accuracy, precision, recall, and F1, summarized as the mean and sample
+standard deviation across seeds.
 
 Decisions
 ---------
@@ -25,8 +28,16 @@ Decisions
   train, so the test AUROC is undefined. Stratifying keeps errors in both halves.
 - One classifier per strategy is fit on the training images from all five
   pairs together. Several pairs have fewer than 10 errors, so a separate model
-  per pair would be fit on a handful of positive examples. AUROC is reported on
-  the pooled test images and, separately, on each pair's test images.
+  per pair would be fit on a handful of positive examples. Metrics are reported
+  on the pooled test images and, separately, on each pair's test images.
+- Learning rate and ``n_estimators`` are chosen once per strategy and feature
+  group. The search fits on 75% of the outer training half and ranks candidates
+  by AUROC on the remaining 25%, stratified on the label. The outer test half
+  is not used. Every booster seed then refits those chosen values on the full
+  training half. Depth stays 2. Area under the precision-recall curve uses the
+  same mistake probabilities as AUROC and does not use a threshold. Accuracy,
+  precision, recall, and F1 use a probability threshold of 0.5 on the mistake
+  class.
 - Each strategy is scored on all 15 columns, and on each triplet alone. A
   triplet is one statistic across the three layer regions, matching Table 2's
   isolated feature groups (AvgInit, VarInit, AvgFin, VarFin), plus NumAttkInit.
@@ -64,7 +75,14 @@ def _ensure_xgboost():
 
 _ensure_xgboost()
 
-from sklearn.metrics import roc_auc_score
+from sklearn.metrics import (
+    accuracy_score,
+    average_precision_score,
+    f1_score,
+    precision_score,
+    recall_score,
+    roc_auc_score,
+)
 from sklearn.model_selection import StratifiedShuffleSplit
 from xgboost import XGBClassifier
 
@@ -84,9 +102,7 @@ FEATURE_GROUPS = {
 }
 CLASSIFIER = {
     'objective': 'binary:logistic',
-    'n_estimators': 100,
     'max_depth': 2,
-    'learning_rate': 0.03,
     'subsample': 0.8,
     'colsample_bytree': 0.8,
     'min_child_weight': 1,
@@ -97,6 +113,13 @@ CLASSIFIER = {
     'device': 'cpu',
     'n_jobs': 2,
 }
+LEARNING_RATES = (0.01, 0.03, 0.1, 0.3)
+N_ESTIMATORS = (50, 100, 200, 400)
+# Used only when the training half cannot support an inner stratified split.
+FALLBACK_LEARNING_RATE = 0.03
+FALLBACK_N_ESTIMATORS = 100
+METRIC_NAMES = ('auroc', 'auprc', 'accuracy', 'precision', 'recall', 'f1')
+DECISION_THRESHOLD = 0.5
 
 
 def glass_blur_mistakes() -> dict[str, np.ndarray]:
@@ -220,22 +243,126 @@ def split_masks(y: np.ndarray, pairs: np.ndarray) -> tuple[np.ndarray, np.ndarra
     return train, test
 
 
-def auroc(y: np.ndarray, probability: np.ndarray) -> float:
-    if len(np.unique(y)) < 2:
+def _ranked_score(y: np.ndarray, probability: np.ndarray, score) -> float:
+    if len(y) == 0 or len(np.unique(y)) < 2:
         return float('nan')
-    return float(roc_auc_score(y, probability))
+    return float(score(y, probability))
 
 
-def evaluate(x: np.ndarray, y: np.ndarray, pairs: np.ndarray, seed: int) -> list[dict]:
-    train, test = split_masks(y, pairs)
-    model = XGBClassifier(**CLASSIFIER, random_state=seed)
+def auroc(y: np.ndarray, probability: np.ndarray) -> float:
+    return _ranked_score(y, probability, roc_auc_score)
+
+
+def auprc(y: np.ndarray, probability: np.ndarray) -> float:
+    """Area under the precision-recall curve for the mistake class."""
+    return _ranked_score(y, probability, average_precision_score)
+
+
+def classification_scores(y: np.ndarray, probability: np.ndarray) -> dict[str, float]:
+    """Ranking scores plus thresholded accuracy, precision, recall, and F1."""
+    if len(y) == 0:
+        return {name: float('nan') for name in METRIC_NAMES}
+    predicted = (probability >= DECISION_THRESHOLD).astype(np.int64)
+    return {
+        'auroc': auroc(y, probability),
+        'auprc': auprc(y, probability),
+        'accuracy': float(accuracy_score(y, predicted)),
+        'precision': float(precision_score(y, predicted, zero_division=0)),
+        'recall': float(recall_score(y, predicted, zero_division=0)),
+        'f1': float(f1_score(y, predicted, zero_division=0)),
+    }
+
+
+def model_params(learning_rate: float, n_estimators: int, seed: int) -> dict:
+    return {
+        **CLASSIFIER,
+        'learning_rate': learning_rate,
+        'n_estimators': n_estimators,
+        'random_state': seed,
+    }
+
+
+def choose_hyperparameters(x_train: np.ndarray, y_train: np.ndarray) -> tuple[float, int]:
+    """Pick learning rate and tree count by validation AUROC on the training half.
+
+    The fit uses the first booster seed. Callers refit every seed on the full
+    training half with the returned values. Depth stays at ``CLASSIFIER``.
+    """
+    counts = np.bincount(y_train.astype(np.int64))
+    if counts.size < 2 or int(counts.min()) < 2:
+        print(
+            f'  inner split unavailable, using learning_rate={FALLBACK_LEARNING_RATE:g} '
+            f'n_estimators={FALLBACK_N_ESTIMATORS}',
+            flush=True,
+        )
+        return FALLBACK_LEARNING_RATE, FALLBACK_N_ESTIMATORS
+    splitter = StratifiedShuffleSplit(n_splits=1, test_size=0.25, random_state=SPLIT_SEED)
+    try:
+        fit_index, val_index = next(splitter.split(np.zeros((len(y_train), 1)), y_train))
+    except ValueError:
+        print(
+            f'  inner split unavailable, using learning_rate={FALLBACK_LEARNING_RATE:g} '
+            f'n_estimators={FALLBACK_N_ESTIMATORS}',
+            flush=True,
+        )
+        return FALLBACK_LEARNING_RATE, FALLBACK_N_ESTIMATORS
+
+    best_key = None
+    best = (FALLBACK_LEARNING_RATE, FALLBACK_N_ESTIMATORS)
+    best_score = float('nan')
+    for learning_rate in LEARNING_RATES:
+        for n_estimators in N_ESTIMATORS:
+            model = XGBClassifier(**model_params(learning_rate, n_estimators, SEEDS[0]))
+            model.fit(x_train[fit_index], y_train[fit_index])
+            probability = model.predict_proba(x_train[val_index])[:, 1]
+            score = auroc(y_train[val_index], probability)
+            # Prefer a defined AUROC, then fewer trees, then a smaller step size.
+            key = (
+                score if np.isfinite(score) else -np.inf,
+                -n_estimators,
+                -learning_rate,
+            )
+            if best_key is None or key > best_key:
+                best_key = key
+                best = (learning_rate, n_estimators)
+                best_score = score
+    learning_rate, n_estimators = best
+    print(
+        f'  chose learning_rate={learning_rate:g} n_estimators={n_estimators} '
+        f'(val AUROC {best_score:.4f})',
+        flush=True,
+    )
+    return learning_rate, n_estimators
+
+
+def evaluate(
+    x: np.ndarray,
+    y: np.ndarray,
+    pairs: np.ndarray,
+    seed: int,
+    learning_rate: float,
+    n_estimators: int,
+    train: np.ndarray,
+    test: np.ndarray,
+) -> list[dict]:
+    model = XGBClassifier(**model_params(learning_rate, n_estimators, seed))
     model.fit(x[train], y[train])
     probability = model.predict_proba(x[test])[:, 1]
-    scores = [{'pair': 'all', 'auroc': auroc(y[test], probability)}]
+    scores = [{'pair': 'all', **classification_scores(y[test], probability)}]
     for pair in dict.fromkeys(pairs.tolist()):
         chosen = pairs[test] == pair
-        scores.append({'pair': pair, 'auroc': auroc(y[test][chosen], probability[chosen])})
+        scores.append({
+            'pair': pair,
+            **classification_scores(y[test][chosen], probability[chosen]),
+        })
     return scores
+
+
+def _mean_std(values: list[float]) -> tuple[float, float]:
+    finite = [value for value in values if np.isfinite(value)]
+    mean = float(np.mean(finite)) if finite else float('nan')
+    std = float(np.std(finite, ddof=1)) if len(finite) > 1 else float('nan')
+    return mean, std
 
 
 def summarize(runs: list[dict], strategies: list[str], pairs: list[str]) -> list[dict]:
@@ -243,40 +370,55 @@ def summarize(runs: list[dict], strategies: list[str], pairs: list[str]) -> list
     for strategy in strategies:
         for features in FEATURE_GROUPS:
             for pair in ('all', *pairs):
-                values = [
-                    row['auroc'] for row in runs
+                matched = [
+                    row for row in runs
                     if row['strategy'] == strategy
                     and row['features'] == features
                     and row['pair'] == pair
                 ]
-                finite = [value for value in values if np.isfinite(value)]
-                summary.append({
+                by_seed = {row['seed']: row for row in matched}
+                record = {
                     'strategy': strategy,
                     'features': features,
                     'pair': pair,
-                    'mean_auroc': float(np.mean(finite)) if finite else float('nan'),
-                    'sample_std_auroc': float(np.std(finite, ddof=1)) if len(finite) > 1 else float('nan'),
-                    **{f'seed_{seed}': float(value) for seed, value in zip(SEEDS, values)},
-                })
+                    'learning_rate': matched[0]['learning_rate'],
+                    'n_estimators': matched[0]['n_estimators'],
+                }
+                for metric in METRIC_NAMES:
+                    values = [float(by_seed[seed][metric]) for seed in SEEDS]
+                    mean, std = _mean_std(values)
+                    record[f'mean_{metric}'] = mean
+                    record[f'sample_std_{metric}'] = std
+                    for seed, value in zip(SEEDS, values):
+                        record[f'{metric}_seed_{seed}'] = value
+                summary.append(record)
     return summary
 
 
 def pooled_summary_table(rows: list[dict]) -> list[dict]:
-    """One row per strategy. Columns are the pooled-test AUROC of each feature group."""
-    grouped: dict[str, dict[str, dict]] = {}
+    """One row per strategy and feature group, pooled test, mean ± std."""
+    grouped: dict[tuple[str, str], dict] = {}
     for row in rows:
         if row['pair'] != 'all':
             continue
-        grouped.setdefault(row['strategy'], {})[row['features']] = row
+        grouped[(row['strategy'], row['features'])] = row
     table = []
     for strategy in STRATEGIES:
-        if strategy not in grouped:
-            continue
-        record = {'strategy': strategy}
         for features in FEATURE_GROUPS:
-            cell = grouped[strategy][features]
-            record[features] = f"{float(cell['mean_auroc']):.3f} ± {float(cell['sample_std_auroc']):.3f}"
-        table.append(record)
+            cell = grouped.get((strategy, features))
+            if cell is None:
+                continue
+            record = {
+                'strategy': strategy,
+                'features': features,
+                'learning_rate': cell['learning_rate'],
+                'n_estimators': cell['n_estimators'],
+            }
+            for metric in METRIC_NAMES:
+                mean = float(cell[f'mean_{metric}'])
+                std = float(cell[f'sample_std_{metric}'])
+                record[metric] = f'{mean:.3f} ± {std:.3f}'
+            table.append(record)
     return table
 
 
@@ -303,19 +445,36 @@ def main():
     runs = []
     for strategy in STRATEGIES:
         x, y, pair_per_row = assemble(labels, features, strategy)
+        train, test = split_masks(y, pair_per_row)
         for feature_name, columns in FEATURE_GROUPS.items():
             selected = x[:, columns]
+            print(f'{strategy} / {feature_name}: tuning', flush=True)
+            learning_rate, n_estimators = choose_hyperparameters(selected[train], y[train])
             for seed in SEEDS:
-                for score in evaluate(selected, y, pair_per_row, seed):
+                for score in evaluate(
+                    selected,
+                    y,
+                    pair_per_row,
+                    seed,
+                    learning_rate,
+                    n_estimators,
+                    train,
+                    test,
+                ):
                     runs.append({
                         'strategy': strategy,
                         'features': feature_name,
                         'seed': seed,
+                        'learning_rate': learning_rate,
+                        'n_estimators': n_estimators,
                         **score,
                     })
+                    rendered = ', '.join(
+                        f'{name} {score[name]:.4f}' for name in METRIC_NAMES
+                    )
                     print(
-                        f"{strategy} / {feature_name} / {score['pair']} / seed {seed}: "
-                        f"AUROC {score['auroc']:.4f}",
+                        f'{strategy} / {feature_name} / {score["pair"]} / seed {seed}: '
+                        f'{rendered}',
                         flush=True,
                     )
 
@@ -326,8 +485,12 @@ def main():
     table_path = HERE / 'results' / 'features' / 'misclassification_summary.csv'
     write_csv(table_path, table)
     for row in table:
-        cells = ', '.join(f'{name}={row[name]}' for name in FEATURE_GROUPS)
-        print(f'{row["strategy"]}: {cells}', flush=True)
+        cells = ', '.join(f'{name}={row[name]}' for name in METRIC_NAMES)
+        print(
+            f'{row["strategy"]} / {row["features"]} '
+            f'(lr={row["learning_rate"]:g}, trees={row["n_estimators"]}): {cells}',
+            flush=True,
+        )
     print(f'Wrote {table_path}', flush=True)
     print(f'Wrote {out}', flush=True)
 

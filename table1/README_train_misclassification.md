@@ -17,13 +17,15 @@ That forward pass is not the one that wrote the JSONL. Features come from `extra
 
 ## Classifier
 
-Same protocol as `table2/run.py`: 100 trees, max depth 2, learning rate 0.03, subsample 0.8, column subsample 0.8, logistic loss. Seeds are 42, 43, and 44.
+Same fixed settings as `table2/run.py` except the learning rate and the number of trees: max depth 2, subsample 0.8, column subsample 0.8, logistic loss. Seeds are 42, 43, and 44.
+
+Learning rate is chosen from `0.01, 0.03, 0.1, 0.3` and the tree count from `50, 100, 200, 400`, once per strategy and feature group. The search trains on 75% of the outer training half and keeps the pair with the highest AUROC on the other 25%. That inner split is stratified on the label with `random_state=0`. Ties go to fewer trees, then a smaller learning rate. The outer test half is not used for the search. If the training half has too few mistakes for an inner split, the run uses learning rate `0.03` and 100 trees. Every seed then refits the chosen values on the full training half.
 
 An instance is one image. Strategy rows are alternate 15-column feature sets, not extra instances. One model per strategy is fit on the training half of all five pairs together. The split is 50/50, stratified on the label inside each pair, `random_state=0`. Every booster seed uses that same split. Table 2's ordered half is not used: it put every automobile/truck error into train.
 
-Each strategy is scored on all 15 columns and on each triplet alone: `AvgInit`, `VarInit`, `AvgFin`, `VarFin`, `NumAttkInit`. A triplet is one statistic across the three layer regions. `NumAttkInit` is the Table 2 attack count (signs of the input). AUROC is reported on the pooled test half and on each pair's test images. The summary cell is the mean and sample standard deviation across the three seeds.
+Each strategy is scored on all 15 columns and on each triplet alone: `AvgInit`, `VarInit`, `AvgFin`, `VarFin`, `NumAttkInit`. A triplet is one statistic across the three layer regions. `NumAttkInit` is the Table 2 attack count (signs of the input). AUROC, area under the precision-recall curve, accuracy, precision, recall, and F1 are reported on the pooled test half and on each pair's test images. The precision-recall area is average precision on the mistake probabilities, with no threshold. Accuracy, precision, recall, and F1 threshold the mistake probability at 0.5. Each summary cell is the mean and sample standard deviation across the three seeds.
 
 ## Output
 
-- `results/features/misclassification_auroc.csv` — one row per strategy, feature group, and pair.
-- `results/features/misclassification_summary.csv` — pooled test AUROC, `mean ± std`, one row per strategy.
+- `results/features/misclassification_auroc.csv` — one row per strategy, feature group, and pair. Columns include the chosen learning rate and tree count, then the mean, sample standard deviation, and per-seed value of AUROC, area under the precision-recall curve, accuracy, precision, recall, and F1.
+- `results/features/misclassification_summary.csv` — one row per strategy and feature group. Pooled test only. Each metric is `mean ± std`.

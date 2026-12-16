@@ -48,12 +48,13 @@ from xgboost import XGBClassifier
 
 from extract_features import FEATURE_NAMES
 from train_misclassification import (
-    CLASSIFIER,
     SEEDS,
     STRATEGIES,
     assemble,
+    choose_hyperparameters,
     load_features,
     load_labels,
+    model_params,
     split_masks,
 )
 
@@ -112,12 +113,13 @@ def importance_matrix(mean_abs: np.ndarray) -> np.ndarray:
 
 def explain_strategy(x: np.ndarray, y: np.ndarray, pairs: np.ndarray) -> np.ndarray:
     train, test = split_masks(y, pairs)
+    learning_rate, n_estimators = choose_hyperparameters(x[train], y[train])
     background_index = reference_indices(train, REFERENCE_SIZE, REFERENCE_SEED)
     background = x[background_index]
     explained = x[test]
     accumulated = np.zeros(x.shape[1], dtype=np.float64)
     for seed in SEEDS:
-        model = XGBClassifier(**CLASSIFIER, random_state=seed)
+        model = XGBClassifier(**model_params(learning_rate, n_estimators, seed))
         model.fit(x[train], y[train])
         masker = shap.maskers.Independent(background, max_samples=len(background))
         explainer = shap.TreeExplainer(

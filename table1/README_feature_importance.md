@@ -8,7 +8,7 @@ DYLD_LIBRARY_PATH="../.venv/lib/python3.13/site-packages/sklearn/.dylibs" \
   ../.venv/bin/python feature_importance.py
 ```
 
-Labels, the split, and the XGBoost settings are imported from `train_misclassification.py`. The label is the glass-blur 10-class mistake. See `README_train_misclassification.md` for the forward-pass difference between those labels and the JSONL features.
+Labels, the split, and the XGBoost settings are imported from `train_misclassification.py`. Learning rate and tree count are chosen with that script's training-half search before the three seeds are fit. The label is the glass-blur 10-class mistake. See `README_train_misclassification.md` for the forward-pass difference between those labels and the JSONL features.
 
 ## What is explained
 
