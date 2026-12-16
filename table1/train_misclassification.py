@@ -38,12 +38,14 @@ Decisions
   same mistake probabilities as AUROC and does not use a threshold. Accuracy,
   precision, recall, and F1 use a probability threshold of 0.5 on the mistake
   class.
-- Each strategy is scored on all 15 columns, and on each triplet alone. A
-  triplet is one statistic across the three layer regions, matching Table 2's
-  isolated feature groups (AvgInit, VarInit, AvgFin, VarFin), plus NumAttkInit.
-  NumAttkInit counts sign disagreements on the input matrix, which is what
-  Table 2 does. Table 2's Latent Debate Detector drops the earliest region;
-  these runs keep all three regions inside every triplet.
+- Each strategy is scored on all 15 columns, on the five columns from the last
+  layer region only, and on each triplet alone. A triplet is one statistic
+  across the three layer regions, matching Table 2's isolated feature groups
+  (AvgInit, VarInit, AvgFin, VarFin), plus NumAttkInit. NumAttkInit counts
+  sign disagreements on the input matrix, which is what Table 2 does. Table 2's
+  Latent Debate Detector drops the earliest region; these runs keep all three
+  regions inside every triplet. The last region is index 2. ``layer_regions``
+  maps that index to layers 8–11 when the ViT has 12 layers.
 """
 from __future__ import annotations
 
@@ -86,14 +88,22 @@ from sklearn.metrics import (
 from sklearn.model_selection import StratifiedShuffleSplit
 from xgboost import XGBClassifier
 
-from extract_features import FEATURE_NAMES, STRATEGIES
+from extract_features import FEATURE_NAMES, N_LAYER_REGIONS, STRATEGIES
 
 HERE = Path(__file__).resolve().parent
 SEEDS = (42, 43, 44)
 SPLIT_SEED = 0
-# One statistic across the three layer regions. Column order matches FEATURE_NAMES.
+def _region_columns(region: int) -> list[int]:
+    """Column indices whose names end in ``_{region}``."""
+    suffix = f'_{region}'
+    return [index for index, name in enumerate(FEATURE_NAMES) if name.endswith(suffix)]
+
+
+# One statistic across the three layer regions, plus every statistic in the
+# last region. Region 2 is layers 8–11 for a 12-layer ViT (see layer_regions).
 FEATURE_GROUPS = {
     'All': list(range(len(FEATURE_NAMES))),
+    'Upper': _region_columns(N_LAYER_REGIONS - 1),
     'AvgInit': [0, 4, 8],
     'VarInit': [1, 5, 9],
     'AvgFin': [2, 6, 10],
@@ -203,11 +213,6 @@ def load_labels(config_dir: Path, data_dir: Path) -> list[dict]:
                     'y': int(label),
                 })
                 index += 1
-        print(
-            f'{pair}: {int(labels.sum())}/{len(labels)} misclassified '
-            f'({labels.mean():.4f})',
-            flush=True,
-        )
     return rows
 
 
@@ -422,6 +427,36 @@ def pooled_summary_table(rows: list[dict]) -> list[dict]:
     return table
 
 
+def misclassification_counts(labels: list[dict]) -> list[dict]:
+    """Images and mistake share for each pair, then the pooled total.
+
+    Each pair contributes one row per image. An image that belongs to two pairs
+    is counted in both, and again in ``all``.
+    """
+    pairs = list(dict.fromkeys(row['pair'] for row in labels))
+    rows = []
+    for pair in (*pairs, 'all'):
+        chosen = labels if pair == 'all' else [row for row in labels if row['pair'] == pair]
+        n_images = len(chosen)
+        n_misclassified = int(sum(row['y'] for row in chosen))
+        rows.append({
+            'pair': pair,
+            'n_images': n_images,
+            'n_misclassified': n_misclassified,
+            'share': n_misclassified / n_images if n_images else float('nan'),
+        })
+    return rows
+
+
+def log_misclassification_counts(rows: list[dict]) -> None:
+    for row in rows:
+        print(
+            f"{row['pair']}: {row['n_misclassified']}/{row['n_images']} misclassified "
+            f"({row['share']:.4f})",
+            flush=True,
+        )
+
+
 def write_csv(path: Path, rows: list[dict]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open('w', encoding='utf-8', newline='') as handle:
@@ -437,10 +472,11 @@ def main():
     labels = load_labels(config_dir, data_dir)
     features = load_features(feature_path)
     pairs = list(dict.fromkeys(row['pair'] for row in labels))
-    print(f'{len(labels)} images', flush=True)
-    for pair in pairs:
-        chosen = [row['y'] for row in labels if row['pair'] == pair]
-        print(f'  {pair}: {sum(chosen)}/{len(chosen)} misclassified', flush=True)
+    counts = misclassification_counts(labels)
+    log_misclassification_counts(counts)
+    counts_path = HERE / 'results' / 'features' / 'misclassification_counts.csv'
+    write_csv(counts_path, counts)
+    print(f'Wrote {counts_path}', flush=True)
 
     runs = []
     for strategy in STRATEGIES:
